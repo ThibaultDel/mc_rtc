@@ -18,6 +18,7 @@ ImpulseFunction::ImpulseFunction(const mc_rbdyn::Robot & robot, const mc_rbdyn::
   registerUpdates(Update::B, &ImpulseFunction::updateb);
   registerUpdates(Update::Jacobian, &ImpulseFunction::updateJacobian);
   addOutputDependency<ImpulseFunction>(Output::B, Update::B);
+  addInputDependency<ImpulseFunction>(Update::B, *this, Output::Jacobian);
   addOutputDependency<ImpulseFunction>(Output::Jacobian, Update::Jacobian);
   addInputDependency<ImpulseFunction>(Update::Jacobian, tvm_robot, Robot::Output::H);
   addInputDependency<ImpulseFunction>(Update::Jacobian, tvm_robot, Robot::Output::C);
@@ -75,6 +76,7 @@ ImpulseFunction::ImpulseFunction(const std::shared_ptr<mc_tasks::BSplineTrajecto
   registerUpdates(Update::B, &ImpulseFunction::updateb);
   registerUpdates(Update::Jacobian, &ImpulseFunction::updateJacobian);
   addOutputDependency<ImpulseFunction>(Output::B, Update::B);
+  addInputDependency<ImpulseFunction>(Update::B, *this, Output::Jacobian);
   addOutputDependency<ImpulseFunction>(Output::Jacobian, Update::Jacobian);
   addInputDependency<ImpulseFunction>(Update::Jacobian, tvm_robot, Robot::Output::H);
   addInputDependency<ImpulseFunction>(Update::Jacobian, tvm_robot, Robot::Output::C);
@@ -206,14 +208,14 @@ void ImpulseFunction::updateb() // TODO possibly make this function dependent on
   num_qd(38) = current_vel.at(23);//RWRR
   num_qd(39) = current_vel.at(24);//RWRP
   num_qd(40) = current_vel.at(25);//RHDY
-  // b_ = pre_multiplier_ * J_dq_new * q_d; 
-  b_ = pre_multiplier_ * J_dq_new * num_qd;
+  b_ = pre_multiplier_ * J_dq_new * q_d; 
+  // b_ = pre_multiplier_ * J_dq_new * num_qd;
   
   if(linear_constraint_flag){
     Eigen::Vector3d diff_pos = robot_.frame("Hammer_head").position().translation() - BSplineVel_->target().translation();
     double current_pos = diff_pos.norm();
     if(*Activation_height_ * K_ < current_pos && current_pos < *Activation_height_){
-      Eigen::Vector3d hammer_linear_vel = linear_jacobian * q_d;
+      Eigen::Vector3d hammer_linear_vel = linear_jacobian_ * q_d;
       double d_dot = (current_pos > 1e-6) ? (diff_pos.dot(hammer_linear_vel) / current_pos) : 0.0;
       double d_limit_rate = (1.0 - tau_high_) / (*Activation_height_ - *Activation_height_ * K_) * d_dot;
       if(enforce_high_limit_){
@@ -233,7 +235,7 @@ void ImpulseFunction::updateb() // TODO possibly make this function dependent on
     num_qdd(i) = (current_speed - past_speed) / timestep;
   }
   
-  tau_imp_pred=-1.f * (1+c_res_)/delta_t_ * linear_jacobian.transpose()*me*P_n*linear_jacobian*q_d;
+  tau_imp_pred=-1.f * (1+c_res_)/delta_t_ * linear_jacobian_.transpose()*me_*P_n*linear_jacobian_*q_d;
   last_joint_velocities_ = num_qd;
 
   // now add the limits termwise, lambda*sng(tau_I_max - tau_I)*sqrt(tau_I_max - tau_I)
@@ -264,30 +266,39 @@ void ImpulseFunction::updateb() // TODO possibly make this function dependent on
 
 void ImpulseFunction::updateJacobian()
 {
-  // mc_rtc::log::info("Landed in the updateJacobian of ImpulseFunction");
   const auto & robot = robot_.tvmRobot();
   auto M = robot.H();
 
-  // Check the mass matrix before inversion (for better debugging)
   assert(M.rows() == robot_.mb().nrDof());
   assert(M.cols() == robot_.mb().nrDof());
   assert(std::abs(M.determinant()) > 1e-5 && "Mass matrix is singular");
 
-  // Get jacobian of the robot frame
   const rbd::MultiBody robot_mb = robot_.mb();
   const rbd::MultiBodyConfig mbc = robot_.mbc();
+  
   const auto & world_frame_jacobian = jac_.jacobian(robot_mb, mbc);
   Eigen::MatrixXd full_world_frame_jacobian(6, robot_.mb().nrDof());
   jac_.fullJacobian(robot_mb, world_frame_jacobian, full_world_frame_jacobian);
+  
+  const auto & world_frame_jacobian_dot = jac_.jacobianDot(robot_mb, mbc);
+  Eigen::MatrixXd full_world_frame_jacobian_dot(6, robot_.mb().nrDof());
+  jac_.fullJacobian(robot_mb, world_frame_jacobian_dot, full_world_frame_jacobian_dot);
+
   P_n = normal_ * normal_.transpose();
+  linear_jacobian_ = full_world_frame_jacobian.bottomRows(3);
+  linear_jacobiand_ = full_world_frame_jacobian_dot.bottomRows(3);
 
-  const Eigen::MatrixXd linear_jacobian = full_world_frame_jacobian.bottomRows(3);
-  double me=1/(normal_.transpose() * linear_jacobian*M.inverse()*linear_jacobian.transpose() * normal_);
+  Mi_ = M.inverse();
+  me_ = 1 / (normal_.transpose() * linear_jacobian_ * Mi_ * linear_jacobian_.transpose() * normal_);
+  
+  Eigen::MatrixXd C = coriolis_calculator_.coriolis(robot_mb, mbc);
+  Eigen::MatrixXd M_d_ = C + C.transpose();
+  
+  me_d_ = -1.f * static_cast<double>(normal_.transpose() * (linear_jacobiand_ * Mi_ * linear_jacobian_.transpose() -
+    linear_jacobian_ * Mi_ * M_d_ * Mi_ * linear_jacobian_.transpose() +
+    linear_jacobian_ * Mi_ * linear_jacobiand_.transpose()) * normal_) * me_ * me_;
 
-  assert(full_world_frame_jacobian.cols() == robot_.mb().nrDof());
-
-  // // Generate necessary matrices
-  J_ddq = -1.f * ((c_res_+1.f)/(delta_t_/**lambda*/)) * pre_multiplier_ * linear_jacobian.transpose() * me * P_n * linear_jacobian;// multiplies ddq variable
+  J_ddq = -1.f * ((c_res_+1.f)/(delta_t_)) * pre_multiplier_ * linear_jacobian_.transpose() * me_ * P_n * linear_jacobian_;
 
   splitJacobian(J_ddq, robot.alphaD());
 }

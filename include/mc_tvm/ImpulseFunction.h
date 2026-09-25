@@ -134,6 +134,12 @@ protected:
 
   Eigen::VectorXd lambda;
 
+  Eigen::MatrixXd linear_jacobian_;
+  Eigen::MatrixXd linear_jacobiand_;
+  double me_;
+  double me_d_;
+  Eigen::MatrixXd Mi_;
+
   Eigen::VectorXd me_d;
   Eigen::VectorXd tau_imp_true_force;
   Eigen::VectorXd tau_imp_pred;
