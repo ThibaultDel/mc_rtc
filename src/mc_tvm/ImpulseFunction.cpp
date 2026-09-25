@@ -41,8 +41,8 @@ ImpulseFunction::ImpulseFunction(const mc_rbdyn::Robot & robot, const mc_rbdyn::
   num_qd = Eigen::VectorXd::Zero(robot_.mb().nrDof());
   num_qdd = Eigen::VectorXd::Zero(robot_.mb().nrDof());
   lambda = Eigen::VectorXd::Zero(robot_.mb().nrDof());
-  diff_upper_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
-  diff_lower_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
+  margin_up_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
+  margin_low_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
   high_lambda_latch_ = std::vector<bool>(robot_.mb().nrDof(), false);
   high_lambda_latch_count_ = Eigen::VectorXi::Zero(robot_.mb().nrDof());
   M_previous = robot_.tvmRobot().H();
@@ -104,8 +104,8 @@ ImpulseFunction::ImpulseFunction(const std::shared_ptr<mc_tasks::BSplineTrajecto
   num_qd = Eigen::VectorXd::Zero(robot_.mb().nrDof());
   num_qdd = Eigen::VectorXd::Zero(robot_.mb().nrDof());
   lambda = Eigen::VectorXd::Zero(robot_.mb().nrDof());
-  diff_upper_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
-  diff_lower_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
+  margin_up_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
+  margin_low_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
   high_lambda_latch_ = std::vector<bool>(robot_.mb().nrDof(), false);
   high_lambda_latch_count_ = Eigen::VectorXi::Zero(robot_.mb().nrDof());
   M_previous = robot_.tvmRobot().H();
@@ -217,10 +217,10 @@ void ImpulseFunction::updateb() // TODO possibly make this function dependent on
       double d_dot = (current_pos > 1e-6) ? (diff_pos.dot(hammer_linear_vel) / current_pos) : 0.0;
       double d_limit_rate = (1.0 - tau_high_) / (*Activation_height_ - *Activation_height_ * K_) * d_dot;
       if(enforce_high_limit_){
-        b_ += pre_multiplier_ * robot_.tvmRobot().limits().tu * d_limit_rate;
+        b_ -= pre_multiplier_ * robot_.tvmRobot().limits().tu * d_limit_rate;
       }
       else{
-        b_ += pre_multiplier_ * robot_.tvmRobot().limits().tl * d_limit_rate;
+        b_ -= pre_multiplier_ * robot_.tvmRobot().limits().tl * d_limit_rate;
       }
     }
   }
@@ -247,29 +247,15 @@ void ImpulseFunction::updateb() // TODO possibly make this function dependent on
   {
     for (int i = startParam; i < b_.size(); ++i)
     {
-      if (diff_upper_(i) >= 0)
-      {
-        b_(i) += lambda(i) * diff_upper_(i);
-        constraint_right_side_(i) = -1.0 * lambda(i) * diff_upper_(i);
-      } else
-      {
-        b_(i) -= lambda(i) * (-diff_upper_(i));
-        constraint_right_side_(i) = -1.0 * lambda(i) * diff_upper_(i);
-      }
+      b_(i) -= lambda(i) * margin_up_(i);
+      constraint_right_side_(i) = lambda(i) * margin_up_(i);
     }
   } else
   {
     for (int i = startParam; i < b_.size(); ++i)
     {
-      if (diff_lower_(i) <= 0)
-      {
-        b_(i) -= lambda(i) * (-diff_lower_(i));
-        constraint_right_side_(i) = -1.0 * lambda(i) * diff_lower_(i);
-      } else
-      {
-        b_(i) += lambda(i) * diff_lower_(i);
-        constraint_right_side_(i) = -1.0 * lambda(i) * diff_lower_(i);
-      }
+      b_(i) -= lambda(i) * margin_low_(i);
+      constraint_right_side_(i) = lambda(i) * margin_low_(i);
     }
   }
 
@@ -320,11 +306,11 @@ void ImpulseFunction::getLambda()
       limit_low_ = limit_multiplier_ * robot_.tvmRobot().limits().tl;
     }
   }
-  diff_upper_ = tau_imp_pred - limit_high_;
-  diff_lower_ = tau_imp_pred - limit_low_;
+  margin_up_ = limit_high_ - tau_imp_pred;
+  margin_low_ = limit_low_ - tau_imp_pred;
   for (int i = startParam; i < robot_.mb().nrDof(); ++i)
   {
-    if(diff_upper_(i) > 0 || diff_lower_(i) < 0)
+    if(margin_up_(i) < 0 || margin_low_(i) > 0)
       lambda(i)=lambda_high;
     else 
       lambda(i)=lambda_low;

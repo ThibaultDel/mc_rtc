@@ -117,16 +117,9 @@ TVMImpulseConstraint::TVMImpulseConstraint(const std::shared_ptr<mc_tasks::BSpli
 void TVMImpulseConstraint::addToSolver(mc_solver::TVMQPSolver & solver)
 {
       auto & problem = tvm_solver(solver).problem();
-      mc_rtc::log::info("Size of the lower limit is {}", lower_limit_.size());
-      mc_tvm::ImpulseFunctionPtr imp_fn_up = /**static_cast<mc_tvm::ImpulseFunctionPtr *>*/(imp_constr_upper_/*.get()*/);
-      mc_tvm::ImpulseFunctionPtr imp_fn_low = /**static_cast<mc_tvm::ImpulseFunctionPtr *>(imp_constr_lower_.get())*/imp_constr_lower_;
-      mc_rtc::log::info("Created the TVM functions");
       //impulsive torque derivate constraint
-      auto imp_d_up = problem.add( imp_fn_up <= 0.0/*robot_.tvmRobot().limits().tu * limit_multiplier_ * lambda_low_*/, tvm::task_dynamics::None(), {tvm::requirements::PriorityLevel(0)});
-      auto imp_d_low = problem.add( imp_fn_low >= 0.0/*robot_.tvmRobot().limits().tl * limit_multiplier_ * lambda_low_*/, tvm::task_dynamics::None(), {tvm::requirements::PriorityLevel(0)});
-      //impulsive torque derivate constraint
-      //auto imp_up = problem.add();
-      //auto imp_low = problem.add();
+      auto imp_d_up = problem.add( imp_constr_upper_ <= 0.0, tvm::task_dynamics::None(), {tvm::requirements::PriorityLevel(0)});
+      auto imp_d_low = problem.add( imp_constr_lower_ >= 0.0, tvm::task_dynamics::None(), {tvm::requirements::PriorityLevel(0)});
       mc_rtc::log::info("made the problem additions");
       constraints_.push_back(imp_d_up);
       constraints_.push_back(imp_d_low);

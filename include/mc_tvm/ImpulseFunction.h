@@ -111,8 +111,8 @@ protected:
   const bool enforce_high_limit_;
   bool linear_constraint_flag=false;
 
-  Eigen::VectorXd diff_upper_;
-  Eigen::VectorXd diff_lower_;
+  Eigen::VectorXd margin_up_;
+  Eigen::VectorXd margin_low_;
   std::vector<bool> high_lambda_latch_;
   Eigen::VectorXi high_lambda_latch_count_;
 
