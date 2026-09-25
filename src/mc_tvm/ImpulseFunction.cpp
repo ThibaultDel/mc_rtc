@@ -9,8 +9,8 @@
 namespace mc_tvm
 {
 
-ImpulseFunction::ImpulseFunction(const mc_rbdyn::Robot & robot, const mc_rbdyn::RobotFrame & frame, const Eigen::Vector3d normal, double lambda_high, double lambda_low, double c_res, double delta_t, Eigen::VectorXd limit_high, Eigen::VectorXd limit_low, bool enforce_high_limit)
-: tvm::function::abstract::LinearFunction(robot.mb().nrDof()), robot_(robot), frame_(frame), normal_(normal), lambda_high(lambda_high), lambda_low(lambda_low), c_res_(c_res), delta_t_(delta_t), limit_high_(limit_high), limit_low_(limit_low), enforce_high_limit_(enforce_high_limit)
+ImpulseFunction::ImpulseFunction(const mc_rbdyn::Robot & robot, const mc_rbdyn::RobotFrame & frame, const Eigen::Vector3d normal, double lambda_high, double lambda_low, double c_res, double delta_t, double limit_multiplier, Eigen::VectorXd limit_high, Eigen::VectorXd limit_low, bool enforce_high_limit)
+: tvm::function::abstract::LinearFunction(robot.mb().nrDof()), robot_(robot), frame_(frame), normal_(normal), lambda_high(lambda_high), lambda_low(lambda_low), c_res_(c_res), delta_t_(delta_t), limit_multiplier_(limit_multiplier), limit_high_(limit_high), limit_low_(limit_low), enforce_high_limit_(enforce_high_limit)
   , jac_(frame.tvm_frame().rbdJacobian()), coriolis_calculator_(rbd::Coriolis(robot_.mb()))
 {
   assert(frame_->robot().robotIndex() == robot_.robotIndex() && "ImpulseFunction frame must belong to the robot");
@@ -50,7 +50,7 @@ ImpulseFunction::ImpulseFunction(const mc_rbdyn::Robot & robot, const mc_rbdyn::
   constraint_right_side_ = Eigen::VectorXd::Zero(robot_.mb().nrDof());
 }
 
-ImpulseFunction::ImpulseFunction(const std::shared_ptr<mc_tasks::BSplineTrajectoryTask> & BSplineVel, const mc_rbdyn::Robot & robot, const mc_rbdyn::RobotFrame & frame, const Eigen::Vector3d normal, double lambda_high, double lambda_low, double c_res, double delta_t, Eigen::VectorXd limit_high, Eigen::VectorXd limit_low, bool enforce_high_limit, double tau_high, double K, double * Activation_height)
+ImpulseFunction::ImpulseFunction(const std::shared_ptr<mc_tasks::BSplineTrajectoryTask> & BSplineVel, const mc_rbdyn::Robot & robot, const mc_rbdyn::RobotFrame & frame, const Eigen::Vector3d normal, double lambda_high, double lambda_low, double c_res, double delta_t, double limit_multiplier, Eigen::VectorXd limit_high, Eigen::VectorXd limit_low, bool enforce_high_limit, double tau_high, double K, double * Activation_height)
 : tvm::function::abstract::LinearFunction(robot.mb().nrDof()),
   BSplineVel_(BSplineVel),
   robot_(robot),
@@ -60,6 +60,7 @@ ImpulseFunction::ImpulseFunction(const std::shared_ptr<mc_tasks::BSplineTrajecto
   lambda_low(lambda_low),
   c_res_(c_res),
   delta_t_(delta_t),
+  limit_multiplier_(limit_multiplier),
   limit_high_(limit_high),
   limit_low_(limit_low),
   enforce_high_limit_(enforce_high_limit),
@@ -158,24 +159,6 @@ void ImpulseFunction::updateb() // TODO possibly make this function dependent on
 
   q_d_filter_.update(tvm::dot(robot.q(), 1)->value());
   q_d = q_d_filter_.eval();
-
-  b_ = pre_multiplier_ * J_dq_new * q_d;
-
-  if(linear_constraint_flag){
-    Eigen::Vector3d diff_pos = robot_.frame("Hammer_head").position().translation() - BSplineVel_->target().translation();
-    double current_pos = diff_pos.norm();
-    if(*Activation_height_ * K_ < current_pos && current_pos < *Activation_height_){
-      Eigen::Vector3d hammer_linear_vel = linear_jacobian * q_d;
-      double d_dot = (current_pos > 1e-6) ? (diff_pos.dot(hammer_linear_vel) / current_pos) : 0.0;
-      double d_limit_rate = (1.0 - tau_high_) / (*Activation_height_ - *Activation_height_ * K_) * d_dot;
-      if(enforce_high_limit_){
-        b_ += pre_multiplier_ * robot_.tvmRobot().limits().tu * d_limit_rate;
-      }
-      else{
-        b_ += pre_multiplier_ * robot_.tvmRobot().limits().tl * d_limit_rate;
-      }
-    }
-  }
  
   // These are now used as constants but if used in a final version should be taken in initialization from input parameters
   double timestep = 0.005;
@@ -223,7 +206,25 @@ void ImpulseFunction::updateb() // TODO possibly make this function dependent on
   num_qd(38) = current_vel.at(23);//RWRR
   num_qd(39) = current_vel.at(24);//RWRP
   num_qd(40) = current_vel.at(25);//RHDY
-
+  // b_ = pre_multiplier_ * J_dq_new * q_d; 
+  b_ = pre_multiplier_ * J_dq_new * num_qd;
+  
+  if(linear_constraint_flag){
+    Eigen::Vector3d diff_pos = robot_.frame("Hammer_head").position().translation() - BSplineVel_->target().translation();
+    double current_pos = diff_pos.norm();
+    if(*Activation_height_ * K_ < current_pos && current_pos < *Activation_height_){
+      Eigen::Vector3d hammer_linear_vel = linear_jacobian * q_d;
+      double d_dot = (current_pos > 1e-6) ? (diff_pos.dot(hammer_linear_vel) / current_pos) : 0.0;
+      double d_limit_rate = (1.0 - tau_high_) / (*Activation_height_ - *Activation_height_ * K_) * d_dot;
+      if(enforce_high_limit_){
+        b_ += pre_multiplier_ * robot_.tvmRobot().limits().tu * d_limit_rate;
+      }
+      else{
+        b_ += pre_multiplier_ * robot_.tvmRobot().limits().tl * d_limit_rate;
+      }
+    }
+  }
+  
   // Take the numerical derivative of the joint velocities
   for (int i = 0; i < robot_.mb().nrDof(); ++i)
   {
@@ -311,20 +312,16 @@ void ImpulseFunction::getLambda()
     double current_pos = (robot_.frame("Hammer_head").position().translation() - BSplineVel_->target().translation()).norm();
     if(current_pos < *Activation_height_){
       double travelled_distance = *Activation_height_ - current_pos;
-      limit_high_ = robot_.tvmRobot().limits().tu * (1 - tau_high_) / (*Activation_height_ - *Activation_height_* K_) * travelled_distance + robot_.tvmRobot().limits().tu*tau_high_;
-      limit_low_ = robot_.tvmRobot().limits().tl * (1 - tau_high_)/ (*Activation_height_ - *Activation_height_* K_) * travelled_distance + robot_.tvmRobot().limits().tl*tau_high_;
+      limit_high_ = limit_multiplier_ * (robot_.tvmRobot().limits().tu * (1 - tau_high_) / (*Activation_height_ - *Activation_height_* K_) * travelled_distance + robot_.tvmRobot().limits().tu*tau_high_);
+      limit_low_ = limit_multiplier_ * (robot_.tvmRobot().limits().tl * (1 - tau_high_)/ (*Activation_height_ - *Activation_height_* K_) * travelled_distance + robot_.tvmRobot().limits().tl*tau_high_);
     }
     if (current_pos < *Activation_height_ * K_){
-      limit_high_=robot_.tvmRobot().limits().tu;
-      limit_low_=robot_.tvmRobot().limits().tl;
+      limit_high_ = limit_multiplier_ * robot_.tvmRobot().limits().tu;
+      limit_low_ = limit_multiplier_ * robot_.tvmRobot().limits().tl;
     }
   }
-  diff_upper_ = tau_imp_pred - limit_multiplier_*limit_high_;//limit multiplier is a way to change the threshold value
-  diff_lower_ = tau_imp_pred - limit_multiplier_*limit_low_;
-  for (int i = 0; i < startParam; ++i)
-  {
-    lambda(i) = lambda_low;
-  }
+  diff_upper_ = tau_imp_pred - limit_high_;
+  diff_lower_ = tau_imp_pred - limit_low_;
   for (int i = startParam; i < robot_.mb().nrDof(); ++i)
   {
     if(diff_upper_(i) > 0 || diff_lower_(i) < 0)

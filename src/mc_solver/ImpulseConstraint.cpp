@@ -26,11 +26,12 @@ mc_tvm::ImpulseFunctionPtr initialize_imp_cstr(const mc_rbdyn::Robot & robot,
                                      double lambda_low,
                                      double c_res,
                                      double delta_t,
+                                     double limit_multiplier,
                                      Eigen::VectorXd limit_high,
                                      Eigen::VectorXd limit_low,
                                      bool enforce_high)
 {
-  return /*mc_rtc::make_void_ptr<mc_tvm::ImpulseFunctionPtr>*/(std::make_shared<mc_tvm::ImpulseFunction>(robot, frame, normal, lambda_high, lambda_low, c_res, delta_t,
+  return /*mc_rtc::make_void_ptr<mc_tvm::ImpulseFunctionPtr>*/(std::make_shared<mc_tvm::ImpulseFunction>(robot, frame, normal, lambda_high, lambda_low, c_res, delta_t, limit_multiplier,
                                                                                                       limit_high, limit_low, enforce_high));
 }
 
@@ -42,6 +43,7 @@ mc_tvm::ImpulseFunctionPtr initialize_imp_cstr(const std::shared_ptr<mc_tasks::B
                                      double lambda_low,
                                      double c_res,
                                      double delta_t,
+                                     double limit_multiplier,
                                      Eigen::VectorXd limit_high,
                                      Eigen::VectorXd limit_low,
                                      bool enforce_high,
@@ -50,7 +52,7 @@ mc_tvm::ImpulseFunctionPtr initialize_imp_cstr(const std::shared_ptr<mc_tasks::B
                                      double * Activation_height
                                     )
 {
-  return /*mc_rtc::make_void_ptr<mc_tvm::ImpulseFunctionPtr>*/(std::make_shared<mc_tvm::ImpulseFunction>(BSplineVel ,robot, frame, normal, lambda_high, lambda_low, c_res, delta_t,
+  return /*mc_rtc::make_void_ptr<mc_tvm::ImpulseFunctionPtr>*/(std::make_shared<mc_tvm::ImpulseFunction>(BSplineVel ,robot, frame, normal, lambda_high, lambda_low, c_res, delta_t, limit_multiplier,
                                                                                                       limit_high, limit_low, enforce_high, tau_high, K, Activation_height));
 }
 
@@ -64,12 +66,12 @@ TVMImpulseConstraint::TVMImpulseConstraint(const mc_rbdyn::Robot & robot,
                                                  double limit_multiplier)
 : robot_(robot), frame_(frame), lambda_high_(lambda_high), lambda_low_(lambda_low), delta_t_(delta_t), c_res_(c_res),
   limit_multiplier_(limit_multiplier),
+  upper_limit_(robot_.tvmRobot().limits().tu * limit_multiplier_ * (delta_t_/(c_res_+1.f))),
+  lower_limit_(robot_.tvmRobot().limits().tl * limit_multiplier_ * (delta_t_/(c_res_+1.f))),
   const_upper_limit_(robot_.tvmRobot().limits().tu * limit_multiplier_),
   const_lower_limit_(robot_.tvmRobot().limits().tl * limit_multiplier_),
-  imp_constr_lower_(initialize_imp_cstr(robot, frame, normal, lambda_high_, lambda_low_, c_res, delta_t, upper_limit_, const_lower_limit_, false)),
-  imp_constr_upper_(initialize_imp_cstr(robot, frame, normal, lambda_high_, lambda_low_, c_res, delta_t, lower_limit_, const_lower_limit_, true)),
-  upper_limit_(robot_.tvmRobot().limits().tu * limit_multiplier_ * (delta_t_/(c_res_+1.f))),
-  lower_limit_(robot_.tvmRobot().limits().tl * limit_multiplier_ * (delta_t_/(c_res_+1.f)))
+  imp_constr_lower_(initialize_imp_cstr(robot, frame, normal, lambda_high_, lambda_low_, c_res, delta_t, limit_multiplier_, upper_limit_, const_lower_limit_, false)),
+  imp_constr_upper_(initialize_imp_cstr(robot, frame, normal, lambda_high_, lambda_low_, c_res, delta_t, limit_multiplier_, lower_limit_, const_lower_limit_, true))
 {
   mc_rtc::log::info("Size of upper_limit_ is {} x {}", upper_limit_.rows(), upper_limit_.cols());
   mc_rtc::log::info("Size of lower_limit_ is {} x {}", lower_limit_.rows(), lower_limit_.cols());
@@ -92,12 +94,12 @@ TVMImpulseConstraint::TVMImpulseConstraint(const std::shared_ptr<mc_tasks::BSpli
                                                 )
 : BSplineVel_(BSplineVel),robot_(robot), frame_(frame), lambda_high_(lambda_high), lambda_low_(lambda_low), delta_t_(delta_t), c_res_(c_res),
   limit_multiplier_(limit_multiplier),
-  const_upper_limit_(robot_.tvmRobot().limits().tu * limit_multiplier_),
-  const_lower_limit_(robot_.tvmRobot().limits().tl * limit_multiplier_),
   upper_limit_(robot_.tvmRobot().limits().tu * limit_multiplier_),
   lower_limit_(robot_.tvmRobot().limits().tl * limit_multiplier_),
-  imp_constr_lower_(initialize_imp_cstr(BSplineVel ,robot, frame, normal, lambda_high_, lambda_low_, c_res, delta_t, upper_limit_, lower_limit_, false, tau_high, K, Activation_height)),
-  imp_constr_upper_(initialize_imp_cstr(BSplineVel ,robot, frame, normal, lambda_high_, lambda_low_, c_res, delta_t, upper_limit_, lower_limit_, true, tau_high, K, Activation_height)),
+  const_upper_limit_(robot_.tvmRobot().limits().tu * limit_multiplier_),
+  const_lower_limit_(robot_.tvmRobot().limits().tl * limit_multiplier_),
+  imp_constr_lower_(initialize_imp_cstr(BSplineVel ,robot, frame, normal, lambda_high_, lambda_low_, c_res, delta_t, limit_multiplier_, upper_limit_, lower_limit_, false, tau_high, K, Activation_height)),
+  imp_constr_upper_(initialize_imp_cstr(BSplineVel ,robot, frame, normal, lambda_high_, lambda_low_, c_res, delta_t, limit_multiplier_, upper_limit_, lower_limit_, true, tau_high, K, Activation_height)),
   tau_high_(tau_high),
   K_(K),
   Activation_height_(Activation_height)
