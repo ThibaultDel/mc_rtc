@@ -17,6 +17,11 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
 
 namespace mc_solver
 {
@@ -206,6 +211,42 @@ struct PeakTorqueConstraint::Impl
 
   void workerLoop()
   {
+#ifdef __linux__
+    // Demote worker thread out of real-time scheduling (std::thread inherits SCHED_FIFO and CPU
+    // affinity from RT callers like hrpEC, which would starve the RT loop and freeze PREEMPT-RT).
+    {
+      sched_param sch{};
+      sch.sched_priority = 0;
+      ::pthread_setschedparam(::pthread_self(), SCHED_OTHER, &sch);
+
+      cpu_set_t current_set;
+      CPU_ZERO(&current_set);
+      if (::pthread_getaffinity_np(::pthread_self(), sizeof(cpu_set_t), &current_set) == 0)
+      {
+        const long ncpus = ::sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpus > 1)
+        {
+          cpu_set_t new_set;
+          CPU_ZERO(&new_set);
+          const int current_count = CPU_COUNT(&current_set);
+          for (long cpu = 0; cpu < ncpus && cpu < CPU_SETSIZE; ++cpu)
+          {
+            // If inherited single-core RT affinity, place worker on all OTHER cores
+            if (current_count == 1 && CPU_ISSET(cpu, &current_set))
+            {
+              continue;
+            }
+            CPU_SET(cpu, &new_set);
+          }
+          if (CPU_COUNT(&new_set) > 0)
+          {
+            ::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &new_set);
+          }
+        }
+      }
+    }
+#endif
+
     internal::ModelReduction reducer;
 
     while (worker_running_)
@@ -259,12 +300,13 @@ struct PeakTorqueConstraint::Impl
 
       auto t_elapsed = std::chrono::steady_clock::now() - t_start;
       auto target_period = std::chrono::duration<double>(1.0 / std::max(1.0, config_.worker_rate_hz));
-      auto sleep_dur = target_period - t_elapsed;
-      if (sleep_dur > std::chrono::milliseconds(1))
+      auto sleep_dur = std::chrono::duration_cast<std::chrono::milliseconds>(target_period - t_elapsed);
+      if (sleep_dur < std::chrono::milliseconds(2))
       {
-        std::unique_lock<std::mutex> lock(cv_mutex_);
-        cv_.wait_for(lock, sleep_dur, [this]() { return !worker_running_; });
+        sleep_dur = std::chrono::milliseconds(2);
       }
+      std::unique_lock<std::mutex> lock(cv_mutex_);
+      cv_.wait_for(lock, sleep_dur, [this]() { return !worker_running_; });
     }
   }
 
