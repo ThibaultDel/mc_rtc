@@ -34,7 +34,8 @@ struct MC_SOLVER_DLLAPI PeakTorqueConfig
   double worker_rate_hz = 50.0;        ///< Background worker thread rate in Hz
   double c_res = 1.0;                  ///< Coefficient of restitution
   double delta_t = 0.005;              ///< Collision shock duration [s]
-  double horizon = 0.050;              ///< Forward sensitivity simulation horizon [s]
+  double horizon = 0.085;              ///< Minimum forward sensitivity simulation horizon [s]
+  bool auto_horizon = true;            ///< Automatically adapt horizon via Kc*phi = omega^2*Mc*phi eigenvalue problem
 
   // Default elastoplastic friction model parameters (fallback if joint not in joint_friction)
   double K = 5000.0;                   ///< Presliding joint elasticity [Nm/rad]
@@ -99,6 +100,9 @@ public:
   const Eigen::MatrixXd & jacobianV() const;
   double workerRateHz() const;
   double lastSolveTimeMs() const;
+  double lastEffectiveHorizon() const;
+  double lastOmegaMin() const;
+  double lastTSim0() const;
   uint64_t updateSeq() const;
 
   // Configuration setters

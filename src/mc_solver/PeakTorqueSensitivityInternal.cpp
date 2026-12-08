@@ -102,10 +102,60 @@ PeakTorqueSensitivitySolver::PeakTorqueSensitivitySolver(
 {
 }
 
+double PeakTorqueSensitivitySolver::computeMinimalHorizon(double & omega_min_out, double & T_sim_0_out) const
+{
+  omega_min_out = 0.0;
+  T_sim_0_out = 0.0;
+  const int n = red_.n;
+  const double min_floor = delta_t_ + 0.010;
+
+  if (n <= 0 || red_.nr <= 0 || static_cast<int>(joint_params_.size()) < n)
+  {
+    return std::min(0.250, min_floor);
+  }
+
+  Eigen::VectorXd K_vec(n);
+  for (int i = 0; i < n; ++i)
+  {
+    K_vec(i) = joint_params_[static_cast<size_t>(i)].K;
+  }
+
+  Eigen::MatrixXd Kc = red_.A.transpose() * K_vec.asDiagonal() * red_.A;
+  Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXd> ges(Kc, red_.Mc, Eigen::EigenvaluesOnly);
+  if (ges.info() != Eigen::Success)
+  {
+    return std::min(0.250, min_floor);
+  }
+
+  const auto & evals = ges.eigenvalues();
+  double min_lambda = std::numeric_limits<double>::infinity();
+  for (Eigen::Index i = 0; i < evals.size(); ++i)
+  {
+    if (evals(i) > 1e-8 && evals(i) < min_lambda)
+    {
+      min_lambda = evals(i);
+    }
+  }
+
+  if (!std::isfinite(min_lambda))
+  {
+    return std::min(0.250, min_floor);
+  }
+
+  omega_min_out = std::sqrt(min_lambda);
+  T_sim_0_out = M_PI / (2.0 * omega_min_out);
+
+  // Half-sine impulse centroid sits at delta_t / 2; add one quarter-period T_sim,0 of the
+  // slowest structural mode so both shock and post-shock ringdown peaks are captured.
+  double H_modal = std::max(min_floor, 0.5 * delta_t_ + T_sim_0_out);
+  return std::clamp(H_modal, min_floor, 0.250);
+}
+
 SensitivityOutput PeakTorqueSensitivitySolver::solve(
     const Eigen::VectorXd & v_pre,
     const Eigen::VectorXd & J_imp,
-    double horizon)
+    double horizon,
+    bool auto_horizon)
 {
   SensitivityOutput out;
   const int n = red_.n;
@@ -142,13 +192,22 @@ SensitivityOutput PeakTorqueSensitivitySolver::solve(
   double p_ext = -(1.0 + c_res_) * M_eq * v_n;
   Eigen::VectorXd p_c = w * p_ext;
 
-  // 3. Multi-rate timestepping setup
-  const double h_shock = 0.0001; // 0.1 ms fine resolution for dynamic shock pulse
-  const int N_shock = static_cast<int>(std::round(delta_t_ / h_shock));
+  // 3. Multi-rate timestepping setup with modal minimal horizon from Kc * phi = omega^2 * Mc * phi
+  double omega_min = 0.0;
+  double T_sim_0 = 0.0;
+  double H_min = computeMinimalHorizon(omega_min, T_sim_0);
+  double effective_horizon = auto_horizon ? std::max(horizon, H_min) : std::max(horizon, delta_t_);
+  out.omega_min = omega_min;
+  out.T_sim_0 = T_sim_0;
+  out.effective_horizon = effective_horizon;
+
+  const double h_shock_target = 0.0001; // 0.1 ms fine resolution for dynamic shock pulse
+  int N_shock = (delta_t_ > 0.0) ? std::max(1, static_cast<int>(std::round(delta_t_ / h_shock_target))) : 0;
+  const double h_shock = (N_shock > 0) ? (delta_t_ / static_cast<double>(N_shock)) : h_shock_target;
 
   const double h_ringdown = 0.001; // 1.0 ms nominal step for ringdown
-  const double t_ringdown = std::max(0.0, horizon - delta_t_);
-  const int N_ringdown = static_cast<int>(std::round(t_ringdown / h_ringdown));
+  const double t_ringdown = std::max(0.0, effective_horizon - delta_t_);
+  const int N_ringdown = (t_ringdown > 0.0) ? static_cast<int>(std::ceil(t_ringdown / h_ringdown)) : 0;
 
   std::vector<CisnerosFrictionElement> friction_elements(n);
   for (int i = 0; i < n; ++i)
@@ -158,13 +217,16 @@ SensitivityOutput PeakTorqueSensitivitySolver::solve(
 
   // Initial states at t = 0 (pre-impact consistent state)
   Eigen::VectorXd z = red_.Z.transpose() * v_pre;
-  Eigen::MatrixXd dz_dv = red_.Z.transpose(); // dz(0) / dv_pre = Z^T (nr x N)
+  // Exact pre-impact velocity sensitivity dz(0)/dv_pre = Z^T (matches impact_model PeakTorqueSensitivity)
+  // so viscous sliding peaks at early shock steps carry exact, nonzero gradients in the CBF QP.
+  Eigen::MatrixXd dz_dv = red_.Z.transpose();
   Eigen::MatrixXd de_dv = Eigen::MatrixXd::Zero(n, N);
 
-  // Helper lambda for shock pulse shaping
-  auto eval_pulse = [this](double t) -> double {
-    if (t < 0.0 || t > delta_t_ || delta_t_ <= 1e-9) return 0.0;
-    return (M_PI / (2.0 * delta_t_)) * std::sin(M_PI * t / delta_t_);
+  // Discrete-exact impulse-normalized Half-Sine pulse shaping (matches impact_model)
+  const double sum_kernel = (N_shock >= 1) ? (1.0 / std::tan(M_PI / (2.0 * static_cast<double>(N_shock)))) : 1.0;
+  auto eval_pulse = [this, N_shock, h_shock, sum_kernel](double t) -> double {
+    if (t < 0.0 || t > delta_t_ + 1e-9 || delta_t_ <= 1e-9 || N_shock < 1) return 0.0;
+    return (1.0 / (h_shock * sum_kernel)) * std::sin(M_PI * t / delta_t_);
   };
 
   // Integration loop
@@ -234,15 +296,17 @@ SensitivityOutput PeakTorqueSensitivitySolver::solve(
     // Sensitivity propagation via Implicit Function Theorem:
     // J_newton * (dz_next / dv) = Mc * (dz / dv) - h * A^T * diag(df/de) * (de / dv) + h * dtau_c_ext_dv
     Eigen::MatrixXd J_sens = red_.Mc + h_step * red_.A.transpose() * df_du.asDiagonal() * red_.A;
-    Eigen::LLT<Eigen::MatrixXd> llt_J(J_sens);
-    if (llt_J.info() != Eigen::Success)
-    {
-      mc_rtc::log::warning("[PeakTorqueSensitivityInternal] Cholesky LLT of J_sens failed at step {}", step);
-      return out;
-    }
-
     Eigen::MatrixXd RHS = red_.Mc * dz_dv - h_step * red_.A.transpose() * df_de.asDiagonal() * de_dv + h_step * dtau_c_ext_dv;
-    Eigen::MatrixXd dz_next_dv = llt_J.solve(RHS);
+    Eigen::MatrixXd dz_next_dv;
+    Eigen::LLT<Eigen::MatrixXd> llt_J(J_sens);
+    if (llt_J.info() == Eigen::Success)
+    {
+      dz_next_dv = llt_J.solve(RHS);
+    }
+    else
+    {
+      dz_next_dv = J_sens.ldlt().solve(RHS);
+    }
 
     Eigen::MatrixXd df_dv = df_du.asDiagonal() * red_.A * dz_next_dv + df_de.asDiagonal() * de_dv;
     Eigen::MatrixXd dtau_r_dv = red_.Jm_A_Mc_inv * dtau_c_ext_dv + red_.P_tau * df_dv;
