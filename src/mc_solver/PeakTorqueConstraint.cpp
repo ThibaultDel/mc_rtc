@@ -42,6 +42,7 @@ struct PeakTorqueConstraint::Impl
   int actuated_dofs_ = 0;
   int startParam_ = 0;
   Eigen::VectorXd J_m_;
+  Eigen::VectorXd J_m_embedded_;
   std::vector<internal::JointFrictionParams> joint_params_;
 
   // TVM Function and Constraint binding
@@ -56,6 +57,9 @@ struct PeakTorqueConstraint::Impl
   std::thread worker_thread_;
   std::atomic<bool> worker_running_{false};
   std::atomic<double> last_solve_time_ms_{0.0};
+  std::atomic<double> last_effective_horizon_{0.0};
+  std::atomic<double> last_omega_min_{0.0};
+  std::atomic<double> last_t_sim_0_{0.0};
 
   WorkerInput input_snapshot_;
   std::mutex input_mutex_;
@@ -98,6 +102,24 @@ struct PeakTorqueConstraint::Impl
     else
     {
       J_m_ = Eigen::VectorXd::Constant(actuated_dofs_, 0.05);
+    }
+
+    // Track reflected rotor inertia already embedded by rbd::ForwardDynamics::computeH()
+    // (rotorInertia * gearRatio^2 on 1-DOF joint diagonals) so updateInput() can strip it
+    // and pass pure rigid-body link inertia M_robot to ModelReduction::reduce().
+    J_m_embedded_ = Eigen::VectorXd::Zero(total_dofs_);
+    for (size_t jIdx = 0; jIdx < robot_.mb().joints().size(); ++jIdx)
+    {
+      const auto & j = robot_.mb().joint(static_cast<int>(jIdx));
+      if (j.dof() == 1)
+      {
+        int dofPos = robot_.mb().jointPosInDof(static_cast<int>(jIdx));
+        double J_refl = j.rotorInertia() * j.gearRatio() * j.gearRatio();
+        if (dofPos >= 0 && dofPos < total_dofs_ && J_refl > 0.0)
+        {
+          J_m_embedded_(dofPos) = J_refl;
+        }
+      }
     }
 
     // Initialize friction parameters per joint
@@ -208,13 +230,16 @@ struct PeakTorqueConstraint::Impl
           {
             // 2. Multi-rate dynamic impulse shock sensitivity
             internal::PeakTorqueSensitivitySolver solver(red, J_m_, joint_params_, config_.delta_t, config_.c_res);
-            auto sens = solver.solve(in.v_pre, in.J_n, config_.horizon);
+            auto sens = solver.solve(in.v_pre, in.J_n, config_.horizon, config_.auto_horizon);
 
             if (sens.success)
             {
               auto t_solve_end = std::chrono::high_resolution_clock::now();
               double ms = std::chrono::duration<double, std::milli>(t_solve_end - t_solve_start).count();
               last_solve_time_ms_.store(ms, std::memory_order_relaxed);
+              last_effective_horizon_.store(sens.effective_horizon, std::memory_order_relaxed);
+              last_omega_min_.store(sens.omega_min, std::memory_order_relaxed);
+              last_t_sim_0_.store(sens.T_sim_0, std::memory_order_relaxed);
 
               // 3. Publish to inactive double-buffer
               int cur_read = read_idx_->load(std::memory_order_relaxed);
@@ -297,10 +322,13 @@ struct PeakTorqueConstraint::Impl
       }
     }
 
-    // 3. Mass matrix from ForwardDynamics
+    // 3. Pure rigid-body link mass matrix M_robot from ForwardDynamics
+    // Strip reflected rotor inertia already added by rbd::ForwardDynamics::computeH()
+    // so ModelReduction::reduce() (M0 = M_robot + S^T J_m S) does not double-count J_m.
     rbd::ForwardDynamics fd(robot_.mb());
     fd.computeH(robot_.mb(), robot_.mbc());
     in.M_robot = fd.H();
+    in.M_robot.diagonal() -= J_m_embedded_;
 
     // 4. Bilateral support contact surfaces
     std::vector<std::string> surfaces = config_.contact_surfaces;
@@ -459,6 +487,21 @@ double PeakTorqueConstraint::workerRateHz() const
 double PeakTorqueConstraint::lastSolveTimeMs() const
 {
   return impl_->last_solve_time_ms_.load(std::memory_order_relaxed);
+}
+
+double PeakTorqueConstraint::lastEffectiveHorizon() const
+{
+  return impl_->last_effective_horizon_.load(std::memory_order_relaxed);
+}
+
+double PeakTorqueConstraint::lastOmegaMin() const
+{
+  return impl_->last_omega_min_.load(std::memory_order_relaxed);
+}
+
+double PeakTorqueConstraint::lastTSim0() const
+{
+  return impl_->last_t_sim_0_.load(std::memory_order_relaxed);
 }
 
 uint64_t PeakTorqueConstraint::updateSeq() const

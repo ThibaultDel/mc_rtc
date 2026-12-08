@@ -7,7 +7,9 @@
 #include <Eigen/Core>
 #include <Eigen/Dense>
 #include <Eigen/Cholesky>
+#include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
+#include <algorithm>
 #include <vector>
 #include <cmath>
 
@@ -25,11 +27,25 @@ struct JointFrictionParams
 
   double h = 0.001;     // Timestep [s]
   double Z = 0.0;       // Z = 1 / (K * h + B)
+  double r = 0.0;       // Uniqueness slope (F_S - F_C) / v_S - D
+  double delta = 0.05;  // Stribeck velocity v_S
+  double alpha = 0.0;   // D * delta + F_C
+  double beta = 0.0;    // F_S * delta
+  double a = 0.0;       // Quadratic coefficient D * Z^2 + Z
 
   void initialize(double timestep)
   {
-    h = timestep;
-    Z = 1.0 / (K * h + B);
+    h = std::max(1e-6, timestep);
+    double safe_vs = std::max(1e-6, v_S);
+    double safe_fc = std::min(std::max(0.0, F_C), F_S);
+    double safe_d = std::max(0.0, D);
+
+    Z = 1.0 / std::max(1e-9, K * h + B);
+    r = (F_S - safe_fc) / safe_vs - safe_d;
+    delta = safe_vs;
+    alpha = safe_d * delta + safe_fc;
+    beta = F_S * delta;
+    a = safe_d * Z * Z + Z;
   }
 };
 
@@ -41,29 +57,48 @@ public:
 
   double evaluate_force(double v_star, int & regime) const
   {
-    double f_trial = params_.K * e_ + params_.B * v_star;
-    if (std::abs(f_trial) <= params_.F_S)
+    const double stick_threshold = params_.Z * params_.F_S;
+    if (std::abs(v_star) <= stick_threshold)
     {
       regime = 0; // STICK
-      return f_trial;
+      return v_star / params_.Z;
     }
-    if (f_trial > params_.F_S)
+
+    const double x = std::abs(v_star);
+    const double b_p = -(x + params_.delta + 2.0 * params_.D * params_.Z * x + params_.alpha * params_.Z);
+    const double c_p = params_.D * x * x + params_.alpha * x + params_.beta;
+    const double disc = b_p * b_p - 4.0 * params_.a * c_p;
+    const double sqrt_disc = (disc > 0.0) ? std::sqrt(disc) : 0.0;
+    const double y_pos = (-b_p - sqrt_disc) / (2.0 * params_.a);
+
+    if (v_star > stick_threshold)
     {
       regime = 1; // SLIDE+
-      return params_.F_S;
+      return y_pos;
     }
     regime = -1; // SLIDE-
-    return -params_.F_S;
+    return -y_pos;
   }
 
   double evaluate_derivative(double v_star) const
   {
-    double f_trial = params_.K * e_ + params_.B * v_star;
-    if (std::abs(f_trial) <= params_.F_S)
+    const double stick_threshold = params_.Z * params_.F_S;
+    if (std::abs(v_star) <= stick_threshold)
     {
-      return params_.B;
+      return 1.0 / params_.Z;
     }
-    return 0.0;
+
+    const double x = std::abs(v_star);
+    const double b_p = -(x + params_.delta + 2.0 * params_.D * params_.Z * x + params_.alpha * params_.Z);
+    const double c_p = params_.D * x * x + params_.alpha * x + params_.beta;
+    const double disc = b_p * b_p - 4.0 * params_.a * c_p;
+    const double sqrt_disc = (disc > 0.0) ? std::sqrt(disc) : 1e-12;
+
+    const double db_p = -(1.0 + 2.0 * params_.D * params_.Z);
+    const double dc_p = 2.0 * params_.D * x + params_.alpha;
+    const double num = b_p * db_p - 2.0 * params_.a * dc_p;
+
+    return (-db_p - num / sqrt_disc) / (2.0 * params_.a);
   }
 
   void update_deformation(double e_prev, double f_current)
@@ -119,6 +154,9 @@ struct SensitivityOutput
 {
   Eigen::VectorXd tau_r_peak;    ///< (n x 1) Peak absolute reaction torques [Nm]
   Eigen::MatrixXd dTauMax_dvpre; ///< (n x N) Sensitivity Jacobian w.r.t pre-impact generalized velocity
+  double omega_min = 0.0;        ///< Smallest positive presliding eigenfrequency [rad/s]
+  double T_sim_0 = 0.0;          ///< Quarter-period modal horizon pi / (2 * omega_min) [s]
+  double effective_horizon = 0.0; ///< Horizon actually integrated [s]
   bool success = false;
 };
 
@@ -132,10 +170,18 @@ public:
       double delta_t = 0.005,
       double c_res = 1.0);
 
+  /**
+   * @brief Compute modal minimal horizon via generalized eigenvalue problem Kc * phi = omega^2 * Mc * phi.
+   *
+   * Returns H_min = clamp(max(delta_t + 0.010, 0.5 * delta_t + pi / (2 * omega_min)), delta_t + 0.010, 0.250).
+   */
+  double computeMinimalHorizon(double & omega_min_out, double & T_sim_0_out) const;
+
   SensitivityOutput solve(
       const Eigen::VectorXd & v_pre,
       const Eigen::VectorXd & J_imp,
-      double horizon = 0.050);
+      double horizon = 0.085,
+      bool auto_horizon = true);
 
 private:
   ReductionResults red_;
