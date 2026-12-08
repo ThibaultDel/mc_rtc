@@ -478,6 +478,35 @@ class XYZSelector(XYSelector):
         self.removeButton.show()
 
 
+class AddOffsetDialog(QtWidgets.QDialog):
+    @InitDialogWithOkCancel(Layout=QtWidgets.QFormLayout, apply_=False)
+    def __init__(self, parent, signal_name):
+        self.setWindowTitle("Add offset to {}".format(signal_name))
+        self.offsetEdit = QtWidgets.QLineEdit("0.0", self)
+        self.offsetEdit.setValidator(QtGui.QDoubleValidator())
+        self.offsetEdit.selectAll()
+        self.layout.addRow("Offset value", self.offsetEdit)
+
+        self.inPlaceCheck = QtWidgets.QCheckBox("Modify signal in-place", self)
+        self.inPlaceCheck.setChecked(False)
+        self.layout.addRow(self.inPlaceCheck)
+
+        self.nameEdit = QtWidgets.QLineEdit("{}_offset".format(signal_name), self)
+        self.layout.addRow("New signal name", self.nameEdit)
+
+        self.inPlaceCheck.toggled.connect(
+            lambda checked: self.nameEdit.setEnabled(not checked)
+        )
+        self.offsetEdit.setFocus()
+
+    def getValues(self):
+        try:
+            offset = float(self.offsetEdit.text())
+        except ValueError:
+            offset = 0.0
+        return offset, self.inPlaceCheck.isChecked(), self.nameEdit.text().strip()
+
+
 class MCLogTab(QtWidgets.QWidget):
     canvas_need_update = QtCore.Signal()
 
@@ -485,6 +514,69 @@ class MCLogTab(QtWidgets.QWidget):
         super(MCLogTab, self).__init__(parent)
         self.ui = ui.MCLogTab()
         self.ui.setupUi(self)
+
+        # Wrap left and right signal selector panes in foldable containers
+        self.leftPane = QtWidgets.QWidget(self)
+        leftLayout = QtWidgets.QVBoxLayout(self.leftPane)
+        leftLayout.setContentsMargins(0, 0, 0, 0)
+        self.y1Search = QtWidgets.QLineEdit(self.leftPane)
+        self.y1Search.setPlaceholderText("Search signals...")
+        self.y1Search.setClearButtonEnabled(True)
+        self.y1Search.textChanged.connect(
+            lambda text: self.filterTree(self.ui.y1Selector, text)
+        )
+        leftLayout.addWidget(self.y1Search)
+        self.ui.y1SelectorLayout.removeWidget(self.ui.y1Selector)
+        leftLayout.addWidget(self.ui.y1Selector)
+
+        self.rightPane = QtWidgets.QWidget(self)
+        rightLayout = QtWidgets.QVBoxLayout(self.rightPane)
+        rightLayout.setContentsMargins(0, 0, 0, 0)
+        self.y2Search = QtWidgets.QLineEdit(self.rightPane)
+        self.y2Search.setPlaceholderText("Search signals...")
+        self.y2Search.setClearButtonEnabled(True)
+        self.y2Search.textChanged.connect(
+            lambda text: self.filterTree(self.ui.y2Selector, text)
+        )
+        rightLayout.addWidget(self.y2Search)
+        self.ui.y2SelectorLayout.removeWidget(self.ui.y2Selector)
+        rightLayout.addWidget(self.ui.y2Selector)
+
+        self.ui.horizontalLayout.takeAt(0)
+        center_item = self.ui.horizontalLayout.takeAt(0)
+        self.ui.horizontalLayout.takeAt(0)
+        self.ui.y1SelectorLayout = leftLayout
+        self.ui.y2SelectorLayout = rightLayout
+
+        foldBtnStyle = (
+            "QPushButton { border: 1px solid #aaa; border-radius: 2px;"
+            " background: #e8e8e8; padding: 0px; font-size: 10px; }"
+            "QPushButton:hover { background: #d0d0d0; }"
+        )
+        self.leftFoldButton = QtWidgets.QPushButton("◀", self)
+        self.leftFoldButton.setFixedWidth(16)
+        self.leftFoldButton.setSizePolicy(
+            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Expanding
+        )
+        self.leftFoldButton.setToolTip("Hide left signal pane")
+        self.leftFoldButton.setStyleSheet(foldBtnStyle)
+        self.leftFoldButton.clicked.connect(self.toggleLeftPane)
+
+        self.rightFoldButton = QtWidgets.QPushButton("▶", self)
+        self.rightFoldButton.setFixedWidth(16)
+        self.rightFoldButton.setSizePolicy(
+            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Expanding
+        )
+        self.rightFoldButton.setToolTip("Hide right signal pane")
+        self.rightFoldButton.setStyleSheet(foldBtnStyle)
+        self.rightFoldButton.clicked.connect(self.toggleRightPane)
+
+        self.ui.horizontalLayout.addWidget(self.leftPane)
+        self.ui.horizontalLayout.addWidget(self.leftFoldButton)
+        self.ui.horizontalLayout.addItem(center_item)
+        self.ui.horizontalLayout.setStretch(2, 1)
+        self.ui.horizontalLayout.addWidget(self.rightFoldButton)
+        self.ui.horizontalLayout.addWidget(self.rightPane)
 
         def setupSelector(ySelector):
             ySelector.setHeaderLabels(["Data"])
@@ -499,6 +591,7 @@ class MCLogTab(QtWidgets.QWidget):
         self.y1SelectedItems = []
         self.y2Selected = []
         self.y2SelectedItems = []
+        self._tree_expanded_state = {}
 
         self.XYCanvas = PlotCanvasWithToolbar(self, PlotType.XY)
         self.ui.verticalLayout.insertWidget(0, self.XYCanvas)
@@ -551,14 +644,84 @@ class MCLogTab(QtWidgets.QWidget):
         self.x_data = "t"
 
         if parent is not None:
+            align_grid = getattr(parent, "alignY2Grid", True)
             for c in [self.ui.canvas, self.XYCanvas, self._3DCanvas]:
                 c._left().grid = parent.gridStyles["left"]
                 if c._right() is not None:
                     c._right().grid = parent.gridStyles["right"]
+                c.setAlignY2Grid(align_grid)
 
         self.specials = {}
 
         self.setPlotType(type_)
+
+    def toggleLeftPane(self):
+        visible = not self.leftPane.isVisible()
+        self.leftPane.setVisible(visible)
+        self.leftFoldButton.setText("◀" if visible else "▶")
+        self.leftFoldButton.setToolTip(
+            "Hide left signal pane" if visible else "Show left signal pane"
+        )
+
+    def toggleRightPane(self):
+        visible = not self.rightPane.isVisible()
+        self.rightPane.setVisible(visible)
+        self.rightFoldButton.setText("▶" if visible else "◀")
+        self.rightFoldButton.setToolTip(
+            "Hide right signal pane" if visible else "Show right signal pane"
+        )
+
+    def filterTree(self, ySelector, text):
+        """Filter a QTreeWidget live by case-insensitive substring match,
+        saving and restoring the tree's previous expansion state when search is cleared."""
+        query = text.strip().lower()
+
+        def collect_expanded(item, state):
+            key = getattr(item, "actualText", item.text(0))
+            state[key] = item.isExpanded()
+            for i in range(item.childCount()):
+                collect_expanded(item.child(i), state)
+
+        def restore_expanded(item, state):
+            item.setHidden(False)
+            key = getattr(item, "actualText", item.text(0))
+            if key in state:
+                item.setExpanded(state[key])
+            for i in range(item.childCount()):
+                restore_expanded(item.child(i), state)
+
+        if query:
+            if ySelector not in self._tree_expanded_state:
+                state = {}
+                for i in range(ySelector.topLevelItemCount()):
+                    collect_expanded(ySelector.topLevelItem(i), state)
+                self._tree_expanded_state[ySelector] = state
+        else:
+            saved = self._tree_expanded_state.pop(ySelector, None)
+            if saved is not None:
+                for i in range(ySelector.topLevelItemCount()):
+                    restore_expanded(ySelector.topLevelItem(i), saved)
+                return
+
+        def filter_item(item):
+            child_match = False
+            for i in range(item.childCount()):
+                if filter_item(item.child(i)):
+                    child_match = True
+            if not query:
+                item.setHidden(False)
+                return True
+            disp = item.text(0).lower()
+            actual = getattr(item, "actualText", "").lower()
+            self_match = query in disp or query in actual
+            matched = self_match or child_match
+            item.setHidden(not matched)
+            if child_match:
+                item.setExpanded(True)
+            return matched
+
+        for i in range(ySelector.topLevelItemCount()):
+            filter_item(ySelector.topLevelItem(i))
 
     def plotType(self):
         return PlotType(self.modeSelector.currentIndex())
@@ -582,6 +745,10 @@ class MCLogTab(QtWidgets.QWidget):
             self.activeSelectors = [self.XYZSelector1]
         self.activeCanvas.show()
         [s.show() for s in self.activeSelectors]
+        if hasattr(self, "y1Search"):
+            self.y1Search.setVisible(type_ is PlotType.TIME)
+        if hasattr(self, "y2Search"):
+            self.y2Search.setVisible(type_ is PlotType.TIME)
 
     def setData(self, data):
         self.data = data
@@ -594,6 +761,10 @@ class MCLogTab(QtWidgets.QWidget):
             c._left().grid = copy.deepcopy(gridStyles["left"])
             if c._right():
                 c._right().grid = copy.deepcopy(gridStyles["right"])
+
+    def setAlignY2Grid(self, enabled):
+        for c in [self.ui.canvas, self.XYCanvas, self._3DCanvas]:
+            c.setAlignY2Grid(enabled)
 
     def setColors(self, colors):
         for c in [self.ui.canvas, self.XYCanvas, self._3DCanvas]:
@@ -710,6 +881,33 @@ class MCLogTab(QtWidgets.QWidget):
     def on_y2Selector_customContextMenuRequested(self, point):
         self.showCustomMenu(self.ui.y2Selector, point, 1)
 
+    def _isItemEffectivelyHidden(self, item):
+        cur = item
+        while cur is not None:
+            if cur.isHidden():
+                return True
+            cur = cur.parent()
+        return False
+
+    def updateParentHighlights(self, ySelector):
+        """Highlight parent headers in light blue when any sub-signal under them is selected."""
+        highlight = QtGui.QBrush(QtGui.QColor("#cce8ff"))
+        default_bg = QtGui.QBrush()
+
+        def walk(item):
+            child_selected = False
+            for i in range(item.childCount()):
+                if walk(item.child(i)):
+                    child_selected = True
+            if child_selected and not item.isSelected():
+                item.setBackground(0, highlight)
+            else:
+                item.setBackground(0, default_bg)
+            return item.isSelected() or child_selected
+
+        for i in range(ySelector.topLevelItemCount()):
+            walk(ySelector.topLevelItem(i))
+
     def itemSelectionChanged(self, ySelector, prevSelected, prevSelectedItems, idx):
         if idx == 0:
             add_fn = self.ui.canvas.add_plot_left
@@ -717,7 +915,23 @@ class MCLogTab(QtWidgets.QWidget):
         else:
             add_fn = self.ui.canvas.add_plot_right
             remove_fn = self.ui.canvas.remove_plot_right
-        selected_items = [(i.actualText, i.hasData) for i in ySelector.selectedItems()]
+
+        # Collect all selected items (including any hidden by the search filter)
+        all_selected_items = []
+        hidden_selected_keys = set()
+        it = QtWidgets.QTreeWidgetItemIterator(ySelector)
+        while it.value() is not None:
+            itm = it.value()
+            if itm.isSelected():
+                all_selected_items.append(itm)
+            elif self._isItemEffectivelyHidden(itm) and itm.hasData and itm.actualText in prevSelected:
+                # Re-select hidden items that Qt's view may have dropped while filtered
+                itm.setSelected(True)
+                all_selected_items.append(itm)
+                hidden_selected_keys.add(itm.actualText)
+            it += 1
+
+        selected_items = [(i.actualText, i.hasData) for i in all_selected_items]
 
         def is_selected(s, x):
             if s[1]:
@@ -726,14 +940,15 @@ class MCLogTab(QtWidgets.QWidget):
 
         selected = sorted(
             filter(
-                lambda x: any([is_selected(s, x) for s in selected_items]),
+                lambda x: x in hidden_selected_keys
+                or any([is_selected(s, x) for s in selected_items]),
                 self.data.keys(),
             )
         )
 
         def find_item(s):
             itm = QtWidgets.QTreeWidgetItemIterator(ySelector)
-            while itm:
+            while itm.value() is not None:
                 if itm.value().actualText == s:
                     return itm.value()
                 itm += 1
@@ -755,13 +970,14 @@ class MCLogTab(QtWidgets.QWidget):
             )
             if reply == QtWidgets.QMessageBox.No:
                 selection = ySelector.selectionModel()
-                for itm in ySelector.selectedItems():
+                for itm in all_selected_items:
                     if itm not in prevSelectedItems:
                         selection.select(
                             ySelector.indexFromItem(itm),
                             QtCore.QItemSelectionModel.Deselect,
                         )
                 ySelector.setSelectionModel(selection)
+                self.updateParentHighlights(ySelector)
                 return prevSelected, prevSelectedItems
         for s, l in to_be_added:
             add_fn(self.x_data, s, l)
@@ -769,7 +985,8 @@ class MCLogTab(QtWidgets.QWidget):
             if s not in selected:
                 remove_fn(s)
         self.ui.canvas.draw()
-        return selected, ySelector.selectedItems()
+        self.updateParentHighlights(ySelector)
+        return selected, all_selected_items
 
     def update_y_selectors(self):
         canvas = self.ui.canvas
@@ -820,18 +1037,46 @@ class MCLogTab(QtWidgets.QWidget):
 
         update_y_selector(self.ui.y1Selector)
         update_y_selector(self.ui.y2Selector)
+        if hasattr(self, "y1Search") and self.y1Search.text():
+            self.filterTree(self.ui.y1Selector, self.y1Search.text())
+        if hasattr(self, "y2Search") and self.y2Search.text():
+            self.filterTree(self.ui.y2Selector, self.y2Search.text())
         y1 = filter(lambda k: k in self.data.keys(), canvas._left().plots.keys())
         [self.tree_view.select(y, self.ui.y1Selector, 0) for y in y1]
         y2 = filter(lambda k: k in self.data.keys(), canvas._right().plots.keys())
         [self.tree_view.select(y, self.ui.y2Selector, 1) for y in y2]
         poly = filter(lambda k: k in self.data.keys(), canvas._polygons().plots.keys())
         [self.tree_view.select(y, self.ui.y1Selector, 0) for y in poly]
+        self.updateParentHighlights(self.ui.y1Selector)
+        self.updateParentHighlights(self.ui.y2Selector)
 
     def showCustomMenu(self, ySelector, point, idx):
         item = ySelector.itemAt(point)
         if item is None:
             return
         menu = QtWidgets.QMenu(ySelector)
+        if (
+            item.hasData
+            and self.data is not None
+            and item.actualText in self.data
+            and len(self.data[item.actualText]) > 0
+            and type(self.data[item.actualText][0]) is not unicode
+        ):
+            offset_action = QtWidgets.QAction("Add offset...", menu)
+            offset_action.triggered.connect(
+                lambda checked=False, key=item.actualText, side=idx: self.addOffsetToSignal(
+                    key, side
+                )
+            )
+            menu.addAction(offset_action)
+            pp_action = QtWidgets.QAction("Post-process...", menu)
+            pp_action.triggered.connect(
+                lambda checked=False, key=item.actualText, side=idx: self.openPostProcess(
+                    key, side
+                )
+            )
+            menu.addAction(pp_action)
+            menu.addSeparator()
         action = QtWidgets.QAction("Plot diff", menu)
         action.triggered.connect(
             lambda: RemoveSpecialPlotButton(
@@ -901,6 +1146,48 @@ class MCLogTab(QtWidgets.QWidget):
                     )
                     menu.addAction(action)
         menu.exec_(ySelector.viewport().mapToGlobal(point))
+
+    def addOffsetToSignal(self, key, idx):
+        if self.data is None or key not in self.data:
+            return
+        dlg = AddOffsetDialog(self, key)
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        offset, in_place, out_name = dlg.getValues()
+        if in_place:
+            new_arr = self.data[key] + offset
+            self.data[key] = new_arr
+            # Update any currently plotted line referencing this key
+            for plot_axis in (self.ui.canvas._left(), self.ui.canvas._right()):
+                if plot_axis is None:
+                    continue
+                for y_label, src in list(plot_axis.source.items()):
+                    if src == key and y_label in plot_axis.plots:
+                        plot_axis.data[y_label][1] = new_arr
+                        plot_axis.plots[y_label].set_ydata(new_arr)
+            self.ui.canvas._cached_bounds_key = None
+            self.ui.canvas.draw()
+            self.data.notify_update()
+        else:
+            if not out_name:
+                out_name = "{}_offset".format(key)
+            self.data[out_name] = self.data[key] + offset
+            if idx == 0:
+                self.ui.canvas.add_plot_left(self.x_data, out_name, out_name)
+                if out_name not in self.y1Selected:
+                    self.y1Selected.append(out_name)
+            else:
+                self.ui.canvas.add_plot_right(self.x_data, out_name, out_name)
+                if out_name not in self.y2Selected:
+                    self.y2Selected.append(out_name)
+            self.ui.canvas._cached_bounds_key = None
+            self.ui.canvas.draw()
+            self.data.notify_update()
+
+    def openPostProcess(self, key, idx=0):
+        main_win = self.window()
+        if hasattr(main_win, "open_post_process_tab"):
+            main_win.open_post_process_tab(key, self.x_data, source_tab=self, side=idx)
 
     def style_left(self, y, styleIn=None):
         return self.activeCanvas.style_left(y, styleIn)
@@ -979,6 +1266,8 @@ class MCLogTab(QtWidgets.QWidget):
             tab.y1SelectedItems = tab.ui.y1Selector.selectedItems()
             tab.y2Selected = y2
             tab.y2SelectedItems = tab.ui.y2Selector.selectedItems()
+            tab.updateParentHighlights(tab.ui.y1Selector)
+            tab.updateParentHighlights(tab.ui.y2Selector)
         elif type_ is PlotType.XY:
             if len(y1_label):
                 tab.XYSelector1.removeButton.show()

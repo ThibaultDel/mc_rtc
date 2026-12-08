@@ -806,6 +806,61 @@ class PlotFigure(object):
         self.polyColors = [rgb for rgb in cm2rgb]
 
         self.x_data = "t"
+        self.align_y2_grid = True
+        self._aligning_grid = False
+        if not self._3D and self._right() is not None:
+            self._left().axis().callbacks.connect(
+                "ylim_changed", lambda ax: self._alignY2Grid()
+            )
+            self._right().axis().callbacks.connect(
+                "ylim_changed", lambda ax: self._alignY2Grid()
+            )
+
+    def setAlignY2Grid(self, enabled):
+        self.align_y2_grid = bool(enabled)
+        if not self._3D and self._right() is not None:
+            ax2 = self._right().axis()
+            if self.align_y2_grid:
+                self._alignY2Grid()
+            else:
+                ax2.yaxis.set_major_locator(matplotlib.ticker.AutoLocator())
+                ax2.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+
+    def _alignY2Grid(self):
+        """Align Y2 tick/gridline positions vertically with Y1 without changing Y2 values."""
+        if (
+            self._aligning_grid
+            or not self.align_y2_grid
+            or self._3D
+            or self._right() is None
+            or len(self._left()) == 0
+            or len(self._right()) == 0
+        ):
+            return
+        self._aligning_grid = True
+        try:
+            ax1 = self._left().axis()
+            ax2 = self._right().axis()
+            y1_min, y1_max = ax1.get_ylim()
+            y2_min, y2_max = ax2.get_ylim()
+            y1_span = y1_max - y1_min
+            if abs(y1_span) < 1e-15:
+                return
+            y1_ticks = ax1.get_yticks()
+            in_range = [t for t in y1_ticks if y1_min - 1e-9 * abs(y1_span) <= t <= y1_max + 1e-9 * abs(y1_span)]
+            if len(in_range) == 0:
+                return
+            fracs = [(t - y1_min) / y1_span for t in in_range]
+            y2_ticks = [y2_min + f * (y2_max - y2_min) for f in fracs]
+            ax2.yaxis.set_major_locator(matplotlib.ticker.FixedLocator(y2_ticks))
+            ax2.yaxis.set_major_formatter(
+                matplotlib.ticker.FuncFormatter(
+                    lambda v, pos: "0" if abs(v) < 1e-12 else "{:.4g}".format(v)
+                )
+            )
+            ax2.set_ylim(y2_min, y2_max)
+        finally:
+            self._aligning_grid = False
 
     # Helper function to call something on all axes, call expects an axis argument
     def _axes(self, call):
@@ -827,6 +882,7 @@ class PlotFigure(object):
 
     def _drawGrid(self):
         self._axes(lambda axis: axis.drawGrid())
+        self._alignY2Grid()
 
     def _legend(self):
         self._axes(lambda axis: axis.legend())
@@ -1012,8 +1068,26 @@ class PlotFigure(object):
         return self.polyColors[(self.polyColor - 1) % len(self.polyColors)]
 
     def _next_color(self):
-        self.color += 1
-        return self.colors[(self.color - 1) % self.Ncolor]
+        if self.Ncolor == 0:
+            return "#000000"
+        counts = [0] * self.Ncolor
+        palette_hex = [
+            matplotlib.colors.to_hex(c).lower() for c in self.colors[: self.Ncolor]
+        ]
+        for axis in (self._left(), self._right()):
+            if axis is None:
+                continue
+            for line in axis.plots.values():
+                try:
+                    c_hex = matplotlib.colors.to_hex(line.get_color()).lower()
+                except Exception:
+                    continue
+                if c_hex in palette_hex:
+                    counts[palette_hex.index(c_hex)] += 1
+        min_count = min(counts)
+        idx = counts.index(min_count)
+        self.color = idx + 1
+        return self.colors[idx]
 
     def legend_fontsize(self, size=None):
         if size is None:
@@ -1116,7 +1190,7 @@ class PlotFigure(object):
 
     def _remove_plot(self, SIDE, y_label):
         self.axes[SIDE].remove_plot(y_label)
-        if len(self._left()) == 0 and self._right() and len(self._right()) == 0:
+        if len(self._left()) == 0 and (self._right() is None or len(self._right()) == 0):
             self.color = 0
 
     def remove_plot_left(self, y_label):
@@ -1283,7 +1357,9 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
         self.canvas.mpl_connect("motion_notify_event", self.on_hover)
         self.canvas.mpl_connect("axes_leave_event", self.on_axes_leave)
         self.canvas.mpl_connect("scroll_event", self.on_scroll)
+        self.canvas.mpl_connect("button_press_event", self.on_button_press)
         self.toolbar = NavigationToolbar(self.canvas, self)
+        self._setupMeasureTool()
 
         self._hover_tooltip = QtWidgets.QLabel(self.canvas)
         self._hover_tooltip.setStyleSheet(
@@ -1302,6 +1378,12 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
         self._zoom_y1_limits = None
         self._zoom_y2_limits = None
 
+        # Performance caches for large logs
+        self._hover_bg = None
+        self._hover_marker = None
+        self._cached_bounds_key = None
+        self._cached_bounds = None
+
         self.layout = QVBoxLayout(self)
         self.layout.addWidget(self.canvas)
         self.layout.addWidget(self.toolbar)
@@ -1314,6 +1396,243 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
         )
         self.savingAnimation = False
         self.saveAnimationDialog = SaveAnimationDialog(self)
+
+    def _createMeasureIcon(self):
+        """Draw a crisp cursor-measurement icon (|↔|) for the matplotlib toolbar."""
+        pm = QtGui.QPixmap(24, 24)
+        pm.fill(QtCore.Qt.transparent)
+        painter = QtGui.QPainter(pm)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        pen_v = QtGui.QPen(QtGui.QColor("#1f77b4"), 2)
+        painter.setPen(pen_v)
+        painter.drawLine(5, 3, 5, 21)
+        pen_v2 = QtGui.QPen(QtGui.QColor("#d62728"), 2)
+        painter.setPen(pen_v2)
+        painter.drawLine(19, 3, 19, 21)
+        pen_h = QtGui.QPen(QtGui.QColor("#222222"), 1.8)
+        painter.setPen(pen_h)
+        painter.drawLine(6, 12, 18, 12)
+        # Arrow heads
+        painter.drawLine(6, 12, 9, 9)
+        painter.drawLine(6, 12, 9, 15)
+        painter.drawLine(18, 12, 15, 9)
+        painter.drawLine(18, 12, 15, 15)
+        painter.end()
+        return QtGui.QIcon(pm)
+
+    def _setupMeasureTool(self):
+        """Add a checkable Measure Cursors button right next to Zoom/Pan on the toolbar."""
+        self._measure_active = False
+        self._measure_p1 = None  # (ax, x, y)
+        self._measure_p2 = None  # (ax, x, y)
+        self._measure_artists = []
+
+        self._measure_label = QtWidgets.QLabel(self.canvas)
+        self._measure_label.setStyleSheet(
+            "QLabel { background-color: rgba(30, 30, 30, 225); color: #ffffff;"
+            " border: 1px solid #888; border-radius: 4px; padding: 4px 8px;"
+            " font-family: monospace; font-size: 12px; }"
+        )
+        self._measure_label.setTextFormat(QtCore.Qt.RichText)
+        self._measure_label.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self._measure_label.hide()
+
+        self._measure_action = QtWidgets.QAction(
+            self._createMeasureIcon(), "Measure", self.toolbar
+        )
+        self._measure_action.setCheckable(True)
+        self._measure_action.setToolTip(
+            "Point difference: click two points to measure Δx and Δy (right-click to clear)"
+        )
+        self._measure_action.toggled.connect(self._onMeasureToggled)
+
+        # Insert right after Zoom (or Pan) on the toolbar
+        actions = self.toolbar.actions()
+        insert_before = None
+        for i, act in enumerate(actions):
+            if act.text() in ("Zoom", "Pan"):
+                if i + 1 < len(actions):
+                    insert_before = actions[i + 1]
+                act.triggered.connect(self._deactivateMeasureIfToolbarActive)
+        if insert_before is not None:
+            self.toolbar.insertAction(insert_before, self._measure_action)
+        else:
+            self.toolbar.addAction(self._measure_action)
+
+    def _deactivateMeasureIfToolbarActive(self):
+        mode = getattr(self.toolbar, "mode", "")
+        if mode and self._measure_action.isChecked():
+            self._measure_action.setChecked(False)
+
+    def _onMeasureToggled(self, checked):
+        self._measure_active = checked
+        if checked:
+            # Deactivate Pan or Zoom if active
+            mode = str(getattr(self.toolbar, "mode", "")).lower()
+            if "pan" in mode:
+                self.toolbar.pan()
+            elif "zoom" in mode:
+                self.toolbar.zoom()
+            self.canvas.setCursor(QtCore.Qt.CrossCursor)
+        else:
+            self.canvas.unsetCursor()
+            self._clearMeasure()
+
+    def _clearMeasure(self):
+        for artist in self._measure_artists:
+            try:
+                artist.remove()
+            except Exception:
+                pass
+        self._measure_artists = []
+        self._measure_p1 = None
+        self._measure_p2 = None
+        self._measure_label.hide()
+        self.canvas.draw_idle()
+
+    def _pickPointForMeasure(self, event, target_ax=None):
+        """Return (ax, x, y) snapping to the closest data point if near a line,
+        otherwise using the raw clicked coordinates on target_ax (or left axis)."""
+        mx, my = event.x, event.y
+        p = np.array([mx, my], dtype=float)
+        best_dist = self._hover_pick_radius
+        best_pt = None
+
+        axes_to_check = []
+        if self._left() is not None and len(self._left()):
+            axes_to_check.append(self._left())
+        if self._right() is not None and len(self._right()):
+            axes_to_check.append(self._right())
+
+        for plot_axis in axes_to_check:
+            ax = plot_axis.axis()
+            if target_ax is not None and ax is not target_ax:
+                continue
+            x0, x1 = ax.get_xlim()
+            if x0 > x1:
+                x0, x1 = x1, x0
+            x_margin = (x1 - x0) * 0.05
+            vx0, vx1 = x0 - x_margin, x1 + x_margin
+            for line in plot_axis.plots.values():
+                try:
+                    xdata = np.asarray(line.get_xdata(orig=True), dtype=float)
+                    ydata = np.asarray(line.get_ydata(orig=True), dtype=float)
+                except Exception:
+                    continue
+                n = min(len(xdata), len(ydata))
+                if n == 0:
+                    continue
+                xdata, ydata = xdata[:n], ydata[:n]
+                vis_idx = np.flatnonzero((xdata >= vx0) & (xdata <= vx1))
+                if len(vis_idx) == 0:
+                    continue
+                if len(vis_idx) > 4000:
+                    vis_idx = vis_idx[:: max(1, len(vis_idx) // 4000)]
+                xv, yv = xdata[vis_idx], ydata[vis_idx]
+                valid = np.isfinite(xv) & np.isfinite(yv)
+                if not np.any(valid):
+                    continue
+                xy_pixels = ax.transData.transform(np.column_stack((xv, yv)))
+                seg_indices = np.where(valid[:-1] & valid[1:])[0]
+                if len(seg_indices) > 0:
+                    p1_pix = xy_pixels[seg_indices]
+                    p2_pix = xy_pixels[seg_indices + 1]
+                    d = p2_pix - p1_pix
+                    seg_len_sq = np.sum(d**2, axis=1)
+                    t = np.clip(
+                        np.sum((p - p1_pix) * d, axis=1)
+                        / np.where(seg_len_sq < 1e-12, 1.0, seg_len_sq),
+                        0.0,
+                        1.0,
+                    )
+                    proj = p1_pix + t[:, None] * d
+                    dists = np.hypot(p[0] - proj[:, 0], p[1] - proj[:, 1])
+                    min_idx = int(np.nanargmin(dists))
+                    min_dist = dists[min_idx]
+                    local_idx = (
+                        seg_indices[min_idx]
+                        if t[min_idx] < 0.5
+                        else seg_indices[min_idx] + 1
+                    )
+                else:
+                    valid_idx = np.where(valid)[0]
+                    dists = np.hypot(
+                        p[0] - xy_pixels[valid_idx, 0], p[1] - xy_pixels[valid_idx, 1]
+                    )
+                    min_idx = int(np.nanargmin(dists))
+                    min_dist = dists[min_idx]
+                    local_idx = valid_idx[min_idx]
+                if min_dist < best_dist:
+                    best_dist = min_dist
+                    best_pt = (ax, float(xv[local_idx]), float(yv[local_idx]))
+
+        if best_pt is not None:
+            return best_pt
+
+        ax = target_ax
+        if ax is None:
+            if self._left() is not None and len(self._left()):
+                ax = self._left().axis()
+            elif self._right() is not None and len(self._right()):
+                ax = self._right().axis()
+            else:
+                ax = event.inaxes
+        x_val, y_val = ax.transData.inverted().transform((mx, my))
+        return (ax, float(x_val), float(y_val))
+
+    def on_button_press(self, event):
+        if not self._measure_active or self._3D or event.inaxes is None:
+            return
+        if event.button == 3:  # Right click clears measurement
+            self._clearMeasure()
+            return
+        if event.button != 1:
+            return
+
+        if self._measure_p1 is None or self._measure_p2 is not None:
+            self._clearMeasure()
+            ax, x1, y1 = self._pickPointForMeasure(event)
+            self._measure_p1 = (ax, x1, y1)
+            (dot1,) = ax.plot(
+                [x1],
+                [y1],
+                marker="o",
+                markersize=7,
+                color="#1f77b4",
+                markeredgecolor="white",
+                markeredgewidth=1.5,
+                linestyle="None",
+                zorder=11,
+            )
+            self._measure_artists.append(dot1)
+            self._measure_label.hide()
+            self.canvas.draw_idle()
+        else:
+            ax1, x1, y1 = self._measure_p1
+            ax2, x2, y2 = self._pickPointForMeasure(event, target_ax=ax1)
+            self._measure_p2 = (ax2, x2, y2)
+            (dot2,) = ax2.plot(
+                [x2],
+                [y2],
+                marker="o",
+                markersize=7,
+                color="#d62728",
+                markeredgecolor="white",
+                markeredgewidth=1.5,
+                linestyle="None",
+                zorder=11,
+            )
+            self._measure_artists.append(dot2)
+            dx = x2 - x1
+            dy = y2 - y1
+            self._measure_label.setText(
+                "<b>Δx:</b> {:.5g}<br/><b>Δy:</b> {:.5g}".format(dx, dy)
+            )
+            self._measure_label.adjustSize()
+            self._measure_label.move(10, 10)
+            self._measure_label.show()
+            self._measure_label.raise_()
+            self.canvas.draw_idle()
 
     def setupLockButtons(self):
         layout = QHBoxLayout()
@@ -1583,7 +1902,15 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
         """Return (x_bounds, y1_bounds, y2_bounds) as (min, max) tuples or None.
         These are the full extents of the actual plotted data, used to clamp zoom-out.
         A 1 % margin is added on each side to match the padding PlotFigure.draw() and
-        setMargin() apply to the initial auto-fit view."""
+        setMargin() apply to the initial auto-fit view. Cached across scroll events."""
+
+        cache_key = (
+            tuple(self._left().plots.keys()) if self._left() else (),
+            tuple(self._right().plots.keys()) if self._right() else (),
+            self.x_data,
+        )
+        if self._cached_bounds_key == cache_key and self._cached_bounds is not None:
+            return self._cached_bounds
 
         _MARGIN = 0.01  # must match the 0.01 used in PlotFigure.draw() / setMargin()
 
@@ -1624,7 +1951,9 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
         if not self._3D and self._right() and len(self._right()):
             y2_bounds = axis_bounds(self._right(), 1)
 
-        return x_bounds, y1_bounds, y2_bounds
+        self._cached_bounds_key = cache_key
+        self._cached_bounds = (x_bounds, y1_bounds, y2_bounds)
+        return self._cached_bounds
 
     def on_scroll(self, event):
         """Zoom in/out with the scroll wheel, respecting locked axes and data bounds.
@@ -1692,31 +2021,28 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
             focus = y2_focus if y2_focus is not None else (cur[0] + cur[1]) / 2.0
             self._zoom_y2_limits = zoomed(cur[0], cur[1], focus, zoom, y2_bounds)
 
-        self.draw()
-
-    @staticmethod
-    def _point_to_segment_dist(px, py, x1, y1, x2, y2):
-        """Return (distance, t) where t in [0,1] is the parameter along segment (x1,y1)-(x2,y2)
-        closest to point (px, py). All coordinates are in pixel space."""
-        dx, dy = x2 - x1, y2 - y1
-        seg_len_sq = dx * dx + dy * dy
-        if seg_len_sq < 1e-12:
-            t = 0.0
-        else:
-            t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / seg_len_sq))
-        cx = x1 + t * dx
-        cy = y1 + t * dy
-        dist = math.hypot(px - cx, py - cy)
-        return dist, t
+        # Apply limits directly and use draw_idle() so rapid scroll events coalesce
+        # without re-running legend/grid/subplots_adjust on every wheel tick.
+        x_lim = self.x_limits if self.x_limits is not None else self._zoom_x_limits
+        if x_lim is not None:
+            ax_left.set_xlim(x_lim)
+        y1_lim = self.y1_limits if self.y1_limits is not None else self._zoom_y1_limits
+        if y1_lim is not None and self._left() and len(self._left()):
+            ax_left.set_ylim(y1_lim)
+        y2_lim = self.y2_limits if self.y2_limits is not None else self._zoom_y2_limits
+        if y2_lim is not None and not self._3D and self._right() and len(self._right()):
+            self._right().axis().set_ylim(y2_lim)
+        self.canvas.draw_idle()
 
     def on_hover(self, event):
-        """Show a tooltip with parameter name and x/y value when hovering near a plot line."""
+        """Show a tooltip with parameter name and x/y value when hovering near a plot line.
+        Uses viewport culling, decimation when zoomed out, vectorized segment distance,
+        and blitted marker rendering so interaction stays fast even on 500k+ point logs."""
         if event.inaxes is None or self._3D:
             self._hover_tooltip.hide()
             self._clear_hover_marker()
             return
 
-        # Collect all axes we need to check
         axes_to_check = []
         if self._left() is not None and len(self._left()):
             axes_to_check.append((self._left(), "y1"))
@@ -1730,59 +2056,97 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
         best_ax = None
         best_color = None
 
+        mx, my = event.x, event.y
+        p = np.array([mx, my], dtype=float)
+        max_pts = 4000  # cap per-line points checked per mouse move
+
         for plot_axis, side in axes_to_check:
             ax = plot_axis.axis()
+            x0, x1 = ax.get_xlim()
+            if x0 > x1:
+                x0, x1 = x1, x0
+            x_margin = (x1 - x0) * 0.05
+            vx0, vx1 = x0 - x_margin, x1 + x_margin
+
             for label, line in plot_axis.plots.items():
                 try:
-                    xy_data = line.get_xydata()
+                    xdata = np.asarray(line.get_xdata(orig=True), dtype=float)
+                    ydata = np.asarray(line.get_ydata(orig=True), dtype=float)
                 except Exception:
                     continue
-                if len(xy_data) < 1:
+                n_pts = min(len(xdata), len(ydata))
+                if n_pts == 0:
                     continue
-                # Filter out NaN rows
-                valid = np.isfinite(xy_data[:, 0]) & np.isfinite(xy_data[:, 1])
-                xy_valid = xy_data[valid]
-                if len(xy_valid) == 0:
+                xdata = xdata[:n_pts]
+                ydata = ydata[:n_pts]
+
+                # Cull to points within the visible X window
+                in_view = (xdata >= vx0) & (xdata <= vx1)
+                vis_idx = np.flatnonzero(in_view)
+                if len(vis_idx) == 0:
                     continue
-                # Transform data coords → display (pixel) coords
+
+                # Decimate when zoomed far out; every kept index is still a real sample
+                if len(vis_idx) > max_pts:
+                    step = max(1, len(vis_idx) // max_pts)
+                    vis_idx = vis_idx[::step]
+
+                xv = xdata[vis_idx]
+                yv = ydata[vis_idx]
+                valid = np.isfinite(xv) & np.isfinite(yv)
+                if not np.any(valid):
+                    continue
+
+                xy_vis = np.column_stack((xv, yv))
                 try:
-                    xy_pixels = ax.transData.transform(xy_valid)
+                    xy_pixels = ax.transData.transform(xy_vis)
                 except Exception:
                     continue
 
-                mx, my = event.x, event.y
+                seg_mask = valid[:-1] & valid[1:]
+                seg_indices = np.where(seg_mask)[0]
 
-                # Check every segment between consecutive valid points
-                for i in range(len(xy_pixels) - 1):
-                    x1p, y1p = xy_pixels[i]
-                    x2p, y2p = xy_pixels[i + 1]
-                    dist, t = self._point_to_segment_dist(mx, my, x1p, y1p, x2p, y2p)
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_label = label
-                        # Interpolate data-space coordinates along the segment
-                        best_x = xy_valid[i, 0] * (1 - t) + xy_valid[i + 1, 0] * t
-                        best_y = xy_valid[i, 1] * (1 - t) + xy_valid[i + 1, 1] * t
-                        best_ax = ax
-                        best_color = line.get_color()
+                if len(seg_indices) > 0:
+                    p1_pix = xy_pixels[seg_indices]
+                    p2_pix = xy_pixels[seg_indices + 1]
+                    d = p2_pix - p1_pix
+                    seg_len_sq = np.sum(d**2, axis=1)
+                    seg_len_sq_safe = np.where(seg_len_sq < 1e-12, 1.0, seg_len_sq)
+                    t = np.sum((p - p1_pix) * d, axis=1) / seg_len_sq_safe
+                    t = np.clip(t, 0.0, 1.0)
+                    t = np.where(seg_len_sq < 1e-12, 0.0, t)
 
-                # Also check the last point in isolation (single-point lines)
-                if len(xy_pixels) == 1:
-                    dist = math.hypot(xy_pixels[0, 0] - mx, xy_pixels[0, 1] - my)
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_label = label
-                        best_x = xy_valid[0, 0]
-                        best_y = xy_valid[0, 1]
-                        best_ax = ax
-                        best_color = line.get_color()
+                    proj = p1_pix + t[:, None] * d
+                    dists = np.hypot(p[0] - proj[:, 0], p[1] - proj[:, 1])
+                    min_idx = int(np.nanargmin(dists))
+                    min_dist = dists[min_idx]
+                    local_idx = seg_indices[min_idx] if t[min_idx] < 0.5 else seg_indices[min_idx] + 1
+                else:
+                    min_dist = float("inf")
+                    local_idx = None
+
+                if local_idx is None:
+                    valid_indices = np.where(valid)[0]
+                    pts_pix = xy_pixels[valid_indices]
+                    pt_dists = np.hypot(p[0] - pts_pix[:, 0], p[1] - pts_pix[:, 1])
+                    min_pt_idx = int(np.nanargmin(pt_dists))
+                    min_dist = pt_dists[min_pt_idx]
+                    local_idx = valid_indices[min_pt_idx]
+
+                if local_idx is not None and min_dist < best_dist:
+                    best_dist = min_dist
+                    best_label = label
+                    best_x = xv[local_idx]
+                    best_y = yv[local_idx]
+                    best_ax = ax
+                    best_color = line.get_color()
 
         if best_label is None:
             self._hover_tooltip.hide()
             self._clear_hover_marker()
             return
 
-        # Draw / update the marker dot
+        # Draw / update the marker dot (blitted when background is cached)
         self._update_hover_marker(best_ax, best_x, best_y, best_color)
 
         # Format tooltip text
@@ -1810,10 +2174,12 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
         self._hover_tooltip.raise_()
 
     def _update_hover_marker(self, ax, x, y, color):
-        """Draw or move the hover marker dot on the given axes."""
-        marker = getattr(self, "_hover_marker", None)
-        if marker is not None and marker.axes is ax:
+        """Draw or move the hover marker dot on the given axes using blitting when available."""
+        marker = self._hover_marker
+        if marker is not None and marker.axes is ax and marker in ax.lines:
             marker.set_data([x], [y])
+            marker.set_color(color)
+            marker.set_visible(True)
         else:
             self._clear_hover_marker()
             (marker,) = ax.plot(
@@ -1826,23 +2192,35 @@ class PlotCanvasWithToolbar(PlotFigure, QWidget):
                 markeredgewidth=1.5,
                 linestyle="None",
                 zorder=10,
-                animated=False,
+                animated=True,
             )
             self._hover_marker = marker
-        self.canvas.draw_idle()
 
-    def _clear_hover_marker(self):
-        """Remove the hover marker dot if present."""
-        marker = getattr(self, "_hover_marker", None)
-        if marker is not None:
-            try:
-                marker.remove()
-            except Exception:
-                pass
-            self._hover_marker = None
+        if self._hover_bg is not None:
+            self.canvas.restore_region(self._hover_bg)
+            ax.draw_artist(marker)
+            self.canvas.blit(self.fig.bbox)
+        else:
             self.canvas.draw_idle()
 
+    def _clear_hover_marker(self):
+        """Hide/remove the hover marker dot if present."""
+        marker = self._hover_marker
+        if marker is not None:
+            if self._hover_bg is not None and marker.get_visible():
+                marker.set_visible(False)
+                self.canvas.restore_region(self._hover_bg)
+                self.canvas.blit(self.fig.bbox)
+            elif marker.axes is not None:
+                try:
+                    marker.remove()
+                except Exception:
+                    pass
+                self._hover_marker = None
+                self.canvas.draw_idle()
+
     def on_draw(self, event):
+        self._hover_bg = self.canvas.copy_from_bbox(self.fig.bbox)
         if self.x_limits is not None:
             self.x_limits = self._left().axis().get_xlim()
         elif self._zoom_x_limits is not None:

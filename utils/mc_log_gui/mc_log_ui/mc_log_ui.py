@@ -22,6 +22,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from . import ui
 from .mc_log_data import Data
+from .mc_log_postprocess import MCPostProcessTab
 from .mc_log_tab import MCLogTab
 from .mc_log_types import (
     ColorsSchemeConfiguration,
@@ -112,7 +113,14 @@ def read_log(fpath, tmp=False):
     if fpath.endswith(".bin"):
         tmpf = tempfile.mkstemp(suffix=".flat")
         os.close(tmpf[0])
-        os.system("mc_bin_to_flat {} {}".format(fpath, tmpf[1]))
+        res = subprocess.run(["mc_bin_to_flat", fpath, tmpf[1]])
+        if res.returncode != 0:
+            os.unlink(tmpf[1])
+            raise RuntimeError(
+                "mc_bin_to_flat failed with exit code {} for {}".format(
+                    res.returncode, fpath
+                )
+            )
         return read_log(tmpf[1], True)
     elif fpath.endswith(".flat"):
         return read_flat(fpath, tmp)
@@ -873,6 +881,151 @@ class LabelsTitleEditDialog(QtWidgets.QDialog):
         self.apply()
 
 
+class ExportSignalsDialog(QtWidgets.QDialog):
+    @InitDialogWithOkCancel(Layout=QtWidgets.QFormLayout, apply_=False)
+    def __init__(self, parent):
+        self.setWindowTitle("Export signals")
+        self.main_win = parent
+        self.data = parent.data
+        self.canvas = parent.getCanvas()
+
+        # Range selection
+        self.rangeCombo = QtWidgets.QComboBox(self)
+        self.rangeCombo.addItem("Full log")
+        if self.canvas is not None and not self.canvas._3D:
+            xlim = self.canvas._left().axis().get_xlim()
+            self.xlim = (min(xlim[0], xlim[1]), max(xlim[0], xlim[1]))
+            self.rangeCombo.addItem(
+                "Current plot view ({:.4g} to {:.4g})".format(
+                    self.xlim[0], self.xlim[1]
+                )
+            )
+            self.rangeCombo.setCurrentIndex(1)
+        else:
+            self.xlim = None
+        self.layout.addRow("Range:", self.rangeCombo)
+
+        # Signals selection
+        self.signalsCombo = QtWidgets.QComboBox(self)
+        self.plotted_keys = self._getPlottedKeys()
+        if len(self.plotted_keys) > 0:
+            self.signalsCombo.addItem(
+                "Currently plotted signals ({})".format(len(self.plotted_keys))
+            )
+        self.signalsCombo.addItem(
+            "All signals in log ({})".format(len(self.data.keys()))
+        )
+        self.layout.addRow("Signals:", self.signalsCombo)
+
+        # Format selection
+        self.formatCombo = QtWidgets.QComboBox(self)
+        self.formatCombo.addItems(
+            [
+                "CSV (comma-separated, .csv)",
+                "CSV (semicolon-separated, .csv)",
+                "NumPy archive (.npz)",
+            ]
+        )
+        self.layout.addRow("Format:", self.formatCombo)
+
+    def _getPlottedKeys(self):
+        if self.canvas is None:
+            return []
+        keys = []
+        for axis in (self.canvas._left(), self.canvas._right()):
+            if axis is None:
+                continue
+            for y_label in axis.plots.keys():
+                src = axis.source.get(y_label, y_label)
+                if isinstance(src, str) and src in self.data:
+                    if src not in keys:
+                        keys.append(src)
+                elif y_label in self.data and y_label not in keys:
+                    keys.append(y_label)
+        return keys
+
+    def export_to_file(self, fpath):
+        if self.data is None or len(self.data.keys()) == 0:
+            raise RuntimeError("No log data loaded")
+
+        x_key = getattr(self.canvas, "x_data", "t") if self.canvas is not None else "t"
+        if x_key not in self.data:
+            x_key = "t" if "t" in self.data else next(iter(self.data.keys()))
+
+        use_plotted = (
+            len(self.plotted_keys) > 0 and self.signalsCombo.currentIndex() == 0
+        )
+        if use_plotted:
+            export_keys = [x_key] + [k for k in self.plotted_keys if k != x_key]
+        else:
+            export_keys = [x_key] + sorted(
+                k for k in self.data.keys() if k != x_key
+            )
+
+        x_arr = np.asarray(self.data[x_key], dtype=float)
+        if self.rangeCombo.currentIndex() == 1 and self.xlim is not None:
+            mask = np.isfinite(x_arr) & (x_arr >= self.xlim[0]) & (x_arr <= self.xlim[1])
+            indices = np.flatnonzero(mask)
+        else:
+            indices = np.arange(len(x_arr))
+
+        fmt_idx = self.formatCombo.currentIndex()
+        if fmt_idx == 2:
+            out_dict = {}
+            for k in export_keys:
+                arr = np.asarray(self.data[k])
+                valid_idx = indices[indices < len(arr)]
+                out_dict[k] = arr[valid_idx]
+            np.savez(fpath, **out_dict)
+        else:
+            delim = "," if fmt_idx == 0 else ";"
+            with open(fpath, "w", newline="") as fd:
+                writer = csv.writer(fd, delimiter=delim)
+                writer.writerow(export_keys)
+                cols = [self.data[k] for k in export_keys]
+                col_lens = [len(c) for c in cols]
+                for idx in indices:
+                    row = [
+                        cols[c_i][idx] if idx < col_lens[c_i] else ""
+                        for c_i in range(len(cols))
+                    ]
+                    writer.writerow(row)
+        return len(export_keys), len(indices)
+
+    def accept(self):
+        if self.data is None or len(self.data.keys()) == 0:
+            QtWidgets.QMessageBox.warning(self, "Export signals", "No log data loaded.")
+            return
+        fmt_idx = self.formatCombo.currentIndex()
+        if fmt_idx == 2:
+            file_filter = "NumPy archive (*.npz)"
+            default_ext = ".npz"
+        else:
+            file_filter = "CSV file (*.csv)"
+            default_ext = ".csv"
+        fpath = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export signals", "exported_signals" + default_ext, file_filter
+        )[0]
+        if not fpath:
+            return
+        if not fpath.endswith(default_ext):
+            fpath += default_ext
+        try:
+            n_keys, n_rows = self.export_to_file(fpath)
+            QtWidgets.QMessageBox.information(
+                self,
+                "Export complete",
+                "Exported {} signals ({} samples) to:\n{}".format(
+                    n_keys, n_rows, fpath
+                ),
+            )
+            super(ExportSignalsDialog, self).accept()
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(
+                self, "Export failed", "Failed to export signals:\n{}".format(e)
+            )
+
+
 class MCLogUI(QtWidgets.QMainWindow):
     def __init__(self, parent=None):
         super(MCLogUI, self).__init__(parent)
@@ -892,6 +1045,7 @@ class MCLogUI(QtWidgets.QMainWindow):
             "left": LineStyle(linestyle="--"),
             "right": LineStyle(linestyle=":"),
         }
+        self.alignY2Grid = True
         self.gridStyleFile = (
             os.path.expanduser("~") + "/.config/mc_log_ui/grid_style.json"
         )
@@ -976,6 +1130,8 @@ class MCLogUI(QtWidgets.QMainWindow):
             self.lineStyleMenu.clear()
             tab = self.ui.tabWidget.currentWidget()
             canvas = self.getCanvas()
+            if canvas is None:
+                return
 
             def makePlotMenu(self, name, plots, style_fn):
                 if not len(plots):
@@ -1032,6 +1188,14 @@ class MCLogUI(QtWidgets.QMainWindow):
         )
         self.gridDisplayActionGroup.addAction(self.rightGridAction)
         self.gridStyleMenu.addActions(self.gridDisplayActionGroup.actions())
+        self.gridStyleMenu.addSeparator()
+        self.alignY2GridAction = QtWidgets.QAction(
+            "Align Y2 gridlines with Y1", self.gridStyleMenu
+        )
+        self.alignY2GridAction.setCheckable(True)
+        self.alignY2GridAction.setChecked(self.alignY2Grid)
+        self.alignY2GridAction.toggled.connect(self.setAlignY2Grid)
+        self.gridStyleMenu.addAction(self.alignY2GridAction)
         self.styleMenu.addMenu(self.gridStyleMenu)
 
         # Labels
@@ -1066,6 +1230,9 @@ class MCLogUI(QtWidgets.QMainWindow):
         self.toolsMenu = QtWidgets.QMenu("Tools", self.ui.menubar)
         act = QtWidgets.QAction("Extract keys...", self.toolsMenu)
         act.triggered.connect(lambda: ExtractSelectionDialog(self).exec_())
+        self.toolsMenu.addAction(act)
+        act = QtWidgets.QAction("Export signals...", self.toolsMenu)
+        act.triggered.connect(lambda: ExportSignalsDialog(self).exec_())
         self.toolsMenu.addAction(act)
         act = QtWidgets.QAction("Dump qOut to seqplay", self.toolsMenu)
         act.triggered.connect(DumpSeqPlayDialog(self).exec_)
@@ -1153,6 +1320,8 @@ class MCLogUI(QtWidgets.QMainWindow):
 
     def save_userplot(self):
         tab = self.ui.tabWidget.currentWidget()
+        if not isinstance(tab, MCLogTab):
+            return
         canvas = tab.activeCanvas
         valid = len(canvas._left()) != 0 or len(canvas._right()) != 0
         if not valid:
@@ -1344,7 +1513,8 @@ class MCLogUI(QtWidgets.QMainWindow):
         def setRobot():
             for i in range(self.ui.tabWidget.count() - 1):
                 tab = self.ui.tabWidget.widget(i)
-                assert isinstance(tab, MCLogTab)
+                if not isinstance(tab, MCLogTab):
+                    continue
                 tab.setRobotModule(self.rm, self.jointKeyPrefixes, self.loaded_files)
             self.saveDefaultRobot(action.actual())
 
@@ -1361,7 +1531,7 @@ class MCLogUI(QtWidgets.QMainWindow):
         setRobot()
 
     def getCanvas(self):
-        return self.ui.tabWidget.currentWidget().activeCanvas
+        return getattr(self.ui.tabWidget.currentWidget(), "activeCanvas", None)
 
     @QtCore.Slot()
     def on_actionLoad_triggered(self):
@@ -1437,7 +1607,9 @@ class MCLogUI(QtWidgets.QMainWindow):
         self.ui.tabWidget.setCurrentIndex(self.ui.tabWidget.count() - 1)
 
     def shortcutAxesDialog(self):
-        self.ui.tabWidget.currentWidget().activeCanvas.axesDialog()
+        canvas = self.getCanvas()
+        if canvas is not None:
+            canvas.axesDialog()
 
     def load_csv(self, fpath, clear=True):
         if clear:
@@ -1552,25 +1724,52 @@ class MCLogUI(QtWidgets.QMainWindow):
     def setColorsScheme(self, scheme):
         self.colorsScheme = scheme
         for i in range(self.ui.tabWidget.count() - 1):
-            self.ui.tabWidget.widget(i).setColors(self.colorsScheme.colors())
+            tab = self.ui.tabWidget.widget(i)
+            if hasattr(tab, "setColors"):
+                tab.setColors(self.colorsScheme.colors())
         self.colorsScheme.save(self.colorsFile)
 
     def setPolyColorsScheme(self, scheme):
         self.polyColorsScheme = scheme
         for i in range(self.ui.tabWidget.count() - 1):
-            self.ui.tabWidget.widget(i).setPolyColors(self.polyColorsScheme.colors())
+            tab = self.ui.tabWidget.widget(i)
+            if hasattr(tab, "setPolyColors"):
+                tab.setPolyColors(self.polyColorsScheme.colors())
         self.polyColorsScheme.save(self.polyColorsFile)
+
+    def setAlignY2Grid(self, enabled):
+        self.alignY2Grid = bool(enabled)
+        for i in range(self.ui.tabWidget.count() - 1):
+            tab = self.ui.tabWidget.widget(i)
+            if hasattr(tab, "setAlignY2Grid"):
+                tab.setAlignY2Grid(self.alignY2Grid)
+        canvas = self.getCanvas()
+        if canvas is not None:
+            canvas.draw()
 
     def update_data(self):
         self.update_menu()
         for i in range(self.ui.tabWidget.count() - 1):
             tab = self.ui.tabWidget.widget(i)
-            assert isinstance(tab, MCLogTab)
+            if not isinstance(tab, MCLogTab):
+                continue
             tab.setData(self.data)
             tab.setGridStyles(self.gridStyles)
+            tab.setAlignY2Grid(self.alignY2Grid)
             tab.setRobotModule(self.rm, self.jointKeyPrefixes, self.loaded_files)
             tab.setColors(self.colorsScheme.colors())
             tab.setPolyColors(self.polyColorsScheme.colors())
+
+    def open_post_process_tab(self, signal_key, x_key="t", source_tab=None, side=0):
+        if signal_key not in self.data:
+            return
+        pp_tab = MCPostProcessTab(
+            self, self.data, signal_key, x_key, source_tab=source_tab, side=side
+        )
+        title = "Post-process: {}".format(signal_key)
+        self.ui.tabWidget.insertTab(self.ui.tabWidget.count() - 1, pp_tab, title)
+        self.ui.tabWidget.setCurrentIndex(self.ui.tabWidget.count() - 2)
+        self.updateClosable()
 
     def update_menu(self):
         self.ui.menuCommonPlots.clear()
