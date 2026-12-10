@@ -835,6 +835,12 @@ public:
    */
   void refreshLog();
 
+  /** Start logging into a new file if logging is currently stopped */
+  void startLog();
+
+  /** Stop logging cleanly */
+  void stopLog();
+
 private:
   /** Initialize all robots */
   void init(const std::map<std::string, std::vector<double>> & initqs,
@@ -975,6 +981,7 @@ private:
   std::vector<GlobalPlugin *> plugins_after_always_;
 
   void initGUI();
+  void updateLogGUI();
 
   void start_log();
   void setup_log();

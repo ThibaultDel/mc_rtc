@@ -15,13 +15,36 @@
 namespace mc_control
 {
 
-void MCGlobalController::initGUI()
+void MCGlobalController::updateLogGUI()
 {
   if(controller_ && controller_->gui())
   {
     auto gui = controller_->gui();
     gui->removeCategory({"Global", "Log"});
-    gui->addElement({"Global", "Log"}, mc_rtc::gui::Button("Start a new log", [this]() { this->refreshLog(); }));
+    if(config.enable_log)
+    {
+      gui->addElement({"Global", "Log"},
+                      mc_rtc::gui::Label("Status", [this]() -> std::string {
+                        return "Recording: " + (controller_ ? controller_->logger().path() : std::string{});
+                      }),
+                      mc_rtc::gui::Button("Stop log", [this]() { this->stopLog(); }),
+                      mc_rtc::gui::Button("Start a new log", [this]() { this->refreshLog(); }));
+    }
+    else
+    {
+      gui->addElement({"Global", "Log"},
+                      mc_rtc::gui::Label("Status", []() -> std::string { return "Stopped"; }),
+                      mc_rtc::gui::Button("Start log", [this]() { this->startLog(); }));
+    }
+  }
+}
+
+void MCGlobalController::initGUI()
+{
+  if(controller_ && controller_->gui())
+  {
+    auto gui = controller_->gui();
+    updateLogGUI();
     gui->removeCategory({"Global", "Change controller"});
     gui->addElement({"Global", "Change controller"},
                     mc_rtc::gui::Label("Current controller", [this]() { return current_ctrl; }),

@@ -1037,6 +1037,25 @@ void MCGlobalController::refreshLog()
 {
   controller_->logger().start(current_ctrl, controller_->timeStep, true);
   setup_log();
+  updateLogGUI();
+}
+
+void MCGlobalController::startLog()
+{
+  if(config.enable_log || !controller_) { return; }
+  config.enable_log = true;
+  start_log();
+  updateLogGUI();
+  mc_rtc::log::info("[MCGlobalController] Logging started: {}", controller_->logger().path());
+}
+
+void MCGlobalController::stopLog()
+{
+  if(!config.enable_log || !controller_) { return; }
+  config.enable_log = false;
+  controller_->logger().flush();
+  updateLogGUI();
+  mc_rtc::log::info("[MCGlobalController] Logging stopped (saved to {}).", controller_->logger().path());
 }
 
 void MCGlobalController::setup_log()
