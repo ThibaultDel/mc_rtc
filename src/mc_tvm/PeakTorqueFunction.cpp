@@ -76,7 +76,15 @@ void PeakTorqueFunction::customTorqueLimits(const Eigen::VectorXd & limits)
 void PeakTorqueFunction::updateb()
 {
   int idx = read_idx_->load(std::memory_order_acquire);
-  tau_r_peak_ = (*buffers_)[idx].tau_r_peak;
+  const auto & buf = (*buffers_)[idx];
+  if (buf.epoch != active_epoch_.load(std::memory_order_acquire))
+  {
+    tau_r_peak_.setZero();
+  }
+  else
+  {
+    tau_r_peak_ = buf.tau_r_peak;
+  }
 
   // CBF formulation: J_v * alphaD_act <= gamma * (tau_limit - T_max)
   // LinearFunction: J * alphaD + b <= 0  <=>  J * alphaD <= -b
@@ -89,25 +97,35 @@ void PeakTorqueFunction::updateb()
 void PeakTorqueFunction::updateJacobian()
 {
   int idx = read_idx_->load(std::memory_order_acquire);
-  J_v_ = (*buffers_)[idx].J_v;
+  const auto & buf = (*buffers_)[idx];
 
   const int n = robot_.mb().nrDof() - startParam_;
   const int N = robot_.mb().nrDof();
 
-  if (J_v_.rows() == n && J_v_.cols() == N)
+  if (buf.epoch != active_epoch_.load(std::memory_order_acquire))
   {
-    // Full pre-impact generalized velocity sensitivity J_v in R^(n x N)
-    J_full_ = J_v_;
-  }
-  else if (J_v_.rows() == n && J_v_.cols() == n)
-  {
-    // Fallback: actuated-only sensitivity padded with zeros for floating base
-    J_full_.leftCols(startParam_).setZero();
-    J_full_.rightCols(n) = J_v_;
+    J_v_.setZero();
+    J_full_.setZero();
   }
   else
   {
-    J_full_.setZero();
+    J_v_ = buf.J_v;
+
+    if (J_v_.rows() == n && J_v_.cols() == N)
+    {
+      // Full pre-impact generalized velocity sensitivity J_v in R^(n x N)
+      J_full_ = J_v_;
+    }
+    else if (J_v_.rows() == n && J_v_.cols() == n)
+    {
+      // Fallback: actuated-only sensitivity padded with zeros for floating base
+      J_full_.leftCols(startParam_).setZero();
+      J_full_.rightCols(n) = J_v_;
+    }
+    else
+    {
+      J_full_.setZero();
+    }
   }
 
   // Bind full Jacobian into TVM linear function matrix for alphaD

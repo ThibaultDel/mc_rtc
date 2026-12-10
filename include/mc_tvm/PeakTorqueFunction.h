@@ -27,6 +27,7 @@ struct PeakTorqueBuffer
   Eigen::MatrixXd J_v;        ///< (n x N) full pre-impact velocity sensitivity (floating-base + actuated)
   Eigen::VectorXd tau_r_peak; ///< (n x 1) predicted peak absolute reaction torques [Nm]
   uint64_t seq = 0;
+  uint64_t epoch = 0;         ///< Activation epoch; stale buffers from prior activations are ignored
 };
 
 /**
@@ -62,6 +63,9 @@ public:
 
   void customTorqueLimits(const Eigen::VectorXd & limits);
 
+  void activeEpoch(uint64_t epoch) { active_epoch_.store(epoch, std::memory_order_release); }
+  uint64_t activeEpoch() const { return active_epoch_.load(std::memory_order_acquire); }
+
   // Telemetry getters for logging and GUI
   const Eigen::VectorXd & predictedPeakTorques() const { return tau_r_peak_; }
   const Eigen::VectorXd & torqueLimits() const { return tau_limit_; }
@@ -76,6 +80,7 @@ private:
 
   std::shared_ptr<const std::array<PeakTorqueBuffer, 2>> buffers_;
   std::shared_ptr<const std::atomic<int>> read_idx_;
+  std::atomic<uint64_t> active_epoch_{0};
 
   Eigen::MatrixXd J_full_;          // (n x N)
   Eigen::MatrixXd J_v_;             // (n x N) full pre-impact sensitivity

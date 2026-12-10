@@ -17,6 +17,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
 #ifdef __linux__
 #include <pthread.h>
 #include <sched.h>
@@ -33,6 +36,7 @@ struct WorkerInput
   Eigen::MatrixXd M_robot;
   Eigen::MatrixXd J_c;
   Eigen::VectorXd J_n;
+  uint64_t epoch = 0;
   bool has_data = false;
 };
 
@@ -61,15 +65,22 @@ struct PeakTorqueConstraint::Impl
   // Background worker thread
   std::thread worker_thread_;
   std::atomic<bool> worker_running_{false};
+  std::atomic<bool> worker_busy_{false};
+  std::atomic<bool> solver_active_{true};
+  std::atomic<uint64_t> active_epoch_{0};
   std::atomic<double> last_solve_time_ms_{0.0};
   std::atomic<double> last_effective_horizon_{0.0};
   std::atomic<double> last_omega_min_{0.0};
   std::atomic<double> last_t_sim_0_{0.0};
 
+  // Cached RBDyn helpers to avoid per-tick heap allocations on the RT thread
+  rbd::ForwardDynamics fd_;
+  std::unordered_map<std::string, rbd::Jacobian> contact_jacs_;
+
   WorkerInput input_snapshot_;
+  bool has_new_input_ = false;
   std::mutex input_mutex_;
   std::condition_variable cv_;
-  std::mutex cv_mutex_;
 
   Impl(const mc_rbdyn::Robot & robot,
        const std::string & impact_frame_name,
@@ -78,7 +89,8 @@ struct PeakTorqueConstraint::Impl
     : robot_(robot),
       impact_frame_name_(impact_frame_name),
       impact_normal_(impact_normal.normalized()),
-      config_(config)
+      config_(config),
+      fd_(robot.mb())
   {
     total_dofs_ = static_cast<int>(robot_.mb().nrDof());
     startParam_ = robot_.tvmRobot().qFloatingBase() ? robot_.tvmRobot().qFloatingBase()->space().tSize() : 0;
@@ -200,7 +212,10 @@ struct PeakTorqueConstraint::Impl
   void stopWorker()
   {
     if (!worker_running_) return;
-    worker_running_ = false;
+    {
+      std::lock_guard<std::mutex> lock(input_mutex_);
+      worker_running_ = false;
+    }
     cv_.notify_all();
     if (worker_thread_.joinable())
     {
@@ -214,6 +229,8 @@ struct PeakTorqueConstraint::Impl
 #ifdef __linux__
     // Demote worker thread out of real-time scheduling (std::thread inherits SCHED_FIFO and CPU
     // affinity from RT callers like hrpEC, which would starve the RT loop and freeze PREEMPT-RT).
+    // Also exclude all HyperThreading (SMT) siblings of the RT core so the worker never shares
+    // a physical core / FPU / L1-L2 cache with the RT control loop.
     {
       sched_param sch{};
       sch.sched_priority = 0;
@@ -226,21 +243,85 @@ struct PeakTorqueConstraint::Impl
         const long ncpus = ::sysconf(_SC_NPROCESSORS_ONLN);
         if (ncpus > 1)
         {
+          const int current_count = CPU_COUNT(&current_set);
+          cpu_set_t excluded_set;
+          CPU_ZERO(&excluded_set);
+          long rt_cpu = -1;
+          std::string siblings_str;
+
+          if (current_count == 1)
+          {
+            for (long cpu = 0; cpu < ncpus && cpu < CPU_SETSIZE; ++cpu)
+            {
+              if (CPU_ISSET(cpu, &current_set))
+              {
+                rt_cpu = cpu;
+                CPU_SET(cpu, &excluded_set);
+                break;
+              }
+            }
+            if (rt_cpu >= 0)
+            {
+              std::ifstream sib_file("/sys/devices/system/cpu/cpu" + std::to_string(rt_cpu) +
+                                     "/topology/thread_siblings_list");
+              if (std::getline(sib_file, siblings_str))
+              {
+                std::stringstream ss(siblings_str);
+                std::string token;
+                while (std::getline(ss, token, ','))
+                {
+                  auto dash = token.find('-');
+                  try
+                  {
+                    if (dash != std::string::npos)
+                    {
+                      long a = std::stol(token.substr(0, dash));
+                      long b = std::stol(token.substr(dash + 1));
+                      for (long c = a; c <= b && c < CPU_SETSIZE; ++c)
+                      {
+                        if (c >= 0) CPU_SET(c, &excluded_set);
+                      }
+                    }
+                    else if (!token.empty())
+                    {
+                      long c = std::stol(token);
+                      if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &excluded_set);
+                    }
+                  }
+                  catch (...)
+                  {
+                  }
+                }
+              }
+            }
+          }
+
           cpu_set_t new_set;
           CPU_ZERO(&new_set);
-          const int current_count = CPU_COUNT(&current_set);
           for (long cpu = 0; cpu < ncpus && cpu < CPU_SETSIZE; ++cpu)
           {
-            // If inherited single-core RT affinity, place worker on all OTHER cores
-            if (current_count == 1 && CPU_ISSET(cpu, &current_set))
-            {
-              continue;
-            }
+            if (CPU_ISSET(cpu, &excluded_set)) continue;
             CPU_SET(cpu, &new_set);
+          }
+          // Fallback if machine has only 1 physical core (all CPUs were siblings of rt_cpu)
+          if (CPU_COUNT(&new_set) == 0 && rt_cpu >= 0)
+          {
+            for (long cpu = 0; cpu < ncpus && cpu < CPU_SETSIZE; ++cpu)
+            {
+              if (cpu != rt_cpu) CPU_SET(cpu, &new_set);
+            }
           }
           if (CPU_COUNT(&new_set) > 0)
           {
             ::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &new_set);
+            if (rt_cpu >= 0)
+            {
+              mc_rtc::log::info(
+                  "[PeakTorqueConstraint] Worker demoted to SCHED_OTHER (excluded RT CPU {} + SMT siblings [{}], "
+                  "allowed {} of {} CPUs).",
+                  rt_cpu, siblings_str.empty() ? std::to_string(rt_cpu) : siblings_str,
+                  CPU_COUNT(&new_set), ncpus);
+            }
           }
         }
       }
@@ -251,13 +332,19 @@ struct PeakTorqueConstraint::Impl
 
     while (worker_running_)
     {
-      auto t_start = std::chrono::steady_clock::now();
-
       WorkerInput in;
       {
-        std::lock_guard<std::mutex> lock(input_mutex_);
-        in = input_snapshot_;
+        std::unique_lock<std::mutex> lock(input_mutex_);
+        cv_.wait(lock, [this]() {
+          return !worker_running_ || (has_new_input_ && solver_active_.load(std::memory_order_relaxed));
+        });
+        if (!worker_running_) break;
+        in = std::move(input_snapshot_);
+        has_new_input_ = false;
+        worker_busy_.store(true, std::memory_order_release);
       }
+
+      auto t_start = std::chrono::steady_clock::now();
 
       if (in.has_data && in.v_pre.size() == total_dofs_ && in.M_robot.rows() == total_dofs_)
       {
@@ -282,13 +369,17 @@ struct PeakTorqueConstraint::Impl
               last_omega_min_.store(sens.omega_min, std::memory_order_relaxed);
               last_t_sim_0_.store(sens.T_sim_0, std::memory_order_relaxed);
 
-              // 3. Publish to inactive double-buffer
-              int cur_read = read_idx_->load(std::memory_order_relaxed);
-              int next_write = 1 - cur_read;
-              (*buffers_)[next_write].J_v = sens.dTauMax_dvpre;
-              (*buffers_)[next_write].tau_r_peak = sens.tau_r_peak;
-              (*buffers_)[next_write].seq++;
-              read_idx_->store(next_write, std::memory_order_release);
+              // 3. Publish to inactive double-buffer (skip if epoch advanced while solving)
+              if (in.epoch == active_epoch_.load(std::memory_order_acquire))
+              {
+                int cur_read = read_idx_->load(std::memory_order_relaxed);
+                int next_write = 1 - cur_read;
+                (*buffers_)[next_write].J_v = sens.dTauMax_dvpre;
+                (*buffers_)[next_write].tau_r_peak = sens.tau_r_peak;
+                (*buffers_)[next_write].seq++;
+                (*buffers_)[next_write].epoch = in.epoch;
+                read_idx_->store(next_write, std::memory_order_release);
+              }
             }
           }
         }
@@ -305,13 +396,22 @@ struct PeakTorqueConstraint::Impl
       {
         sleep_dur = std::chrono::milliseconds(2);
       }
-      std::unique_lock<std::mutex> lock(cv_mutex_);
-      cv_.wait_for(lock, sleep_dur, [this]() { return !worker_running_; });
+      {
+        std::unique_lock<std::mutex> lock(input_mutex_);
+        cv_.wait_for(lock, sleep_dur, [this]() { return !worker_running_; });
+      }
+      worker_busy_.store(false, std::memory_order_release);
     }
   }
 
   void updateInput(mc_solver::QPSolver & solver)
   {
+    // Skip expensive computeH + Jacobians on the RT thread while the background worker is mid-solve
+    if (worker_busy_.load(std::memory_order_acquire))
+    {
+      return;
+    }
+
     const auto & mb = robot_.mb();
     const auto & mbc = robot_.mbc();
 
@@ -364,15 +464,14 @@ struct PeakTorqueConstraint::Impl
       }
     }
 
-    // 3. Pure rigid-body link mass matrix M_robot from ForwardDynamics
+    // 3. Pure rigid-body link mass matrix M_robot from cached ForwardDynamics
     // Strip reflected rotor inertia already added by rbd::ForwardDynamics::computeH()
     // so ModelReduction::reduce() (M0 = M_robot + S^T J_m S) does not double-count J_m.
-    rbd::ForwardDynamics fd(robot_.mb());
-    fd.computeH(robot_.mb(), robot_.mbc());
-    in.M_robot = fd.H();
+    fd_.computeH(robot_.mb(), robot_.mbc());
+    in.M_robot = fd_.H();
     in.M_robot.diagonal() -= J_m_embedded_;
 
-    // 4. Bilateral support contact surfaces
+    // 4. Bilateral support contact surfaces (with cached rbd::Jacobian per body)
     std::vector<std::string> surfaces = config_.contact_surfaces;
     if (surfaces.empty())
     {
@@ -392,14 +491,19 @@ struct PeakTorqueConstraint::Impl
     if (!surfaces.empty())
     {
       in.J_c = Eigen::MatrixXd::Zero(6 * surfaces.size(), total_dofs_);
+      Eigen::MatrixXd J_full(6, total_dofs_);
       for (size_t i = 0; i < surfaces.size(); ++i)
       {
         if (robot_.hasSurface(surfaces[i]))
         {
           const auto & surf = robot_.surface(surfaces[i]);
-          rbd::Jacobian c_jac(mb, surf.bodyName());
-          Eigen::MatrixXd J_full(6, total_dofs_);
-          c_jac.fullJacobian(mb, c_jac.jacobian(mb, mbc), J_full);
+          const auto & bodyName = surf.bodyName();
+          auto it = contact_jacs_.find(bodyName);
+          if (it == contact_jacs_.end())
+          {
+            it = contact_jacs_.emplace(bodyName, rbd::Jacobian(mb, bodyName)).first;
+          }
+          it->second.fullJacobian(mb, it->second.jacobian(mb, mbc), J_full);
           in.J_c.middleRows(i * 6, 6) = J_full;
         }
       }
@@ -420,11 +524,14 @@ struct PeakTorqueConstraint::Impl
       in.J_n = Eigen::VectorXd::Zero(total_dofs_);
     }
 
+    in.epoch = active_epoch_.load(std::memory_order_acquire);
     in.has_data = true;
+    solver_active_.store(true, std::memory_order_relaxed);
 
     {
       std::lock_guard<std::mutex> lock(input_mutex_);
-      input_snapshot_ = in;
+      input_snapshot_ = std::move(in);
+      has_new_input_ = true;
     }
     cv_.notify_one();
   }
@@ -457,6 +564,11 @@ void PeakTorqueConstraint::addToSolverImpl(mc_solver::QPSolver & solver)
     case QPSolver::Backend::TVM:
       if (impl_->tvm_constraint_)
       {
+        // Advance activation epoch so stale buffers from any prior swing are ignored
+        // until the first fresh worker solve for this activation arrives.
+        uint64_t ep = impl_->active_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        impl_->fn_->activeEpoch(ep);
+        impl_->solver_active_.store(true, std::memory_order_relaxed);
         impl_->tvm_constraint_->addToSolver(tvm_solver(solver));
       }
       break;
@@ -468,6 +580,7 @@ void PeakTorqueConstraint::addToSolverImpl(mc_solver::QPSolver & solver)
 
 void PeakTorqueConstraint::removeFromSolverImpl(mc_solver::QPSolver & solver)
 {
+  impl_->solver_active_.store(false, std::memory_order_relaxed);
   switch (solver.backend())
   {
     case QPSolver::Backend::TVM:
@@ -548,8 +661,13 @@ double PeakTorqueConstraint::lastTSim0() const
 
 uint64_t PeakTorqueConstraint::updateSeq() const
 {
-  int idx = impl_->read_idx_->load(std::memory_order_relaxed);
-  return (*impl_->buffers_)[idx].seq;
+  int idx = impl_->read_idx_->load(std::memory_order_acquire);
+  const auto & buf = (*impl_->buffers_)[idx];
+  if (buf.epoch != impl_->active_epoch_.load(std::memory_order_acquire))
+  {
+    return 0;
+  }
+  return buf.seq;
 }
 
 void PeakTorqueConstraint::gamma(double g)
